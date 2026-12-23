@@ -174,8 +174,8 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
         typeWeights[dstWOff + k] = eco.typeWeights[srcWOff + k];
       }
 
-      // Hard safety guards: never spawn inside water, steep cliffs, or above timberline
-      if (b === BIOME_WATER || !Number.isNaN(wSurf) || elev >= treeLineM || slopeDeg >= 32) {
+      // Hard safety guards: never spawn inside real water, steep cliffs, or above timberline
+      if (Number.isFinite(wSurf) || elev >= treeLineM || slopeDeg >= 32) {
         continue;
       }
 
@@ -190,8 +190,10 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
 
       // Sparse riparian willow/alder fringe right behind moist river/lake banks
       if (
+        Number.isFinite(sdfD) &&
         sdfD >= 5.2 &&
         sdfD <= 18.0 &&
+        bw > 0 &&
         elev < treeLineM * 0.72 &&
         (bank === BANK_MUD || bank === BANK_REEDS || bank === BANK_SAND) &&
         ecoEdge < 0.25

@@ -64,7 +64,7 @@ export const COARSE_DEM_ZOOM = 10;
 export const ANALYSIS_GRID_SIZE = 192;
 export const MAX_MAP_SIZE_KM = 7;
 export const MIN_MAP_SIZE_KM = 1;
-export const MAP_DATA_VERSION = 8;
+export const MAP_DATA_VERSION = 9;
 
 export type RiverClass = 'stream' | 'river' | 'main';
 
@@ -80,6 +80,7 @@ export interface MapSliderParams {
   seaLevelOffsetM: number;
   heightScale: number;
   mountainHeight: number;
+  autoRivers: boolean;
   riverDensity: number;
   riverWidth: number;
   mainRiverWidthM: number;
@@ -95,6 +96,7 @@ export const DEFAULT_MAP_SLIDERS: MapSliderParams = {
   seaLevelOffsetM: 12,
   heightScale: 1.0,
   mountainHeight: 1.0,
+  autoRivers: false,
   riverDensity: 1.0,
   riverWidth: 1.0,
   mainRiverWidthM: 400,

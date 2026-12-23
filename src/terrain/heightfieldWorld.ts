@@ -111,6 +111,8 @@ export class HeightfieldWorld {
   private borderMat: THREE.MeshBasicMaterial | null = null;
   private terrainMat: THREE.MeshLambertMaterial | null = null;
   private waterMat: THREE.MeshLambertMaterial | null = null;
+  private readonly waterSkyColor = { value: new THREE.Color(0x94b2ca) };
+  private readonly waterNightFactor = { value: 0 };
   private reedMesh: THREE.InstancedMesh | null = null;
   private sedgeMesh: THREE.InstancedMesh | null = null;
   private driftwoodMesh: THREE.InstancedMesh | null = null;
@@ -428,11 +430,13 @@ export class HeightfieldWorld {
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -2,
     });
-    this.waterMat.customProgramCacheKey = () => 'psx-hf-water-fresnel-v2';
+    this.waterMat.customProgramCacheKey = () => 'psx-hf-water-fresnel-v3';
     this.waterMat.onBeforeCompile = (shader) => {
       shader.uniforms.uUnderwater = this.shared.uUnderwater;
       shader.uniforms.uUnderwaterTime = this.shared.uUnderwaterTime;
       shader.uniforms.uUnderwaterNight = this.shared.uUnderwaterNight;
+      shader.uniforms.uWaterSkyColor = this.waterSkyColor;
+      shader.uniforms.uWaterNightFactor = this.waterNightFactor;
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
@@ -451,6 +455,8 @@ export class HeightfieldWorld {
           uniform float uUnderwater;
           uniform float uUnderwaterTime;
           uniform float uUnderwaterNight;
+          uniform vec3 uWaterSkyColor;
+          uniform float uWaterNightFactor;
           varying vec3 vHfWaterWorldPos;`,
         )
         .replace(
@@ -476,9 +482,14 @@ export class HeightfieldWorld {
             diffuseColor.a = 0.96;
           } else {
             vec3 wViewDir = normalize(cameraPosition - vHfWaterWorldPos);
-            float wFresnel = pow(1.0 - max(wViewDir.y, 0.0), 3.0);
-            vec3 wSkyTint = vec3(0.58, 0.70, 0.79);
-            diffuseColor.rgb = mix(diffuseColor.rgb, wSkyTint, clamp(0.14 + wFresnel * 0.45, 0.0, 0.58));
+            float wFresnel = pow(1.0 - max(wViewDir.y, 0.0), 2.8);
+            // Blend with live sky/horizon tint and maintain gentle cool sheen in evening/night
+            vec3 dayTint = mix(vec3(0.54, 0.68, 0.78), uWaterSkyColor, 0.55);
+            vec3 nightTint = vec3(0.18, 0.28, 0.40);
+            vec3 wSkyTint = mix(dayTint, max(uWaterSkyColor * 1.15, nightTint), clamp(uWaterNightFactor, 0.0, 1.0));
+            diffuseColor.rgb = mix(diffuseColor.rgb, wSkyTint, clamp(0.18 + wFresnel * 0.52, 0.0, 0.68));
+            float rippleSheen = 0.5 + 0.5 * sin(vHfWaterWorldPos.x * 0.22 + vHfWaterWorldPos.z * 0.19 + uUnderwaterTime * 1.1);
+            diffuseColor.rgb += mix(vec3(0.0), vec3(0.05, 0.09, 0.14) * (0.35 + wFresnel * 0.65) * (0.65 + rippleSheen * 0.35), clamp(uWaterNightFactor, 0.0, 1.0));
           }`,
         );
     };
@@ -546,7 +557,20 @@ export class HeightfieldWorld {
     }
   }
 
+  setWaterLighting(skyHex: number, nightFactor: number): void {
+    this.waterSkyColor.value.setHex(skyHex);
+    this.waterNightFactor.value = clamp(nightFactor, 0, 1);
+  }
+
   private buildReedTufts(data: GeneratedMapData): void {
+    // Skip all riparian vegetation & driftwood when map has no visible water bodies
+    const hasWater =
+      this.waterSamples.length > 0 ||
+      this.seaMesh !== null ||
+      (data.waterTiles && data.waterTiles.length > 0) ||
+      data.params.seaLevelEnabled;
+    if (!hasWater) return;
+
     // Grounded shoreline ecosystem: reeds/cattails in BANK_REEDS, sedge tussocks along moist banks,
     // and sparse weathered driftwood logs on sandy/gravelly beaches.
     const reedCandidates: Array<{ x: number; y: number; z: number; s: number; r: number }> = [];

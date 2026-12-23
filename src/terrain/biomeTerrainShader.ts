@@ -270,9 +270,9 @@ export function createBiomeTerrainMaterial(
           if (w01 > 0.002) bSum += sampleBankColor(bk01.r, tileUv) * w01;
           if (w11 > 0.002) bSum += sampleBankColor(bk11.r, tileUv) * w11;
           vec3 bCol = bSum / max(0.001, bW);
-          // Darken inner wet margin of beaches/shores slightly for realistic wet sand/gravel transition
-          float wetEdge = smoothstep(0.55, 0.96, bW);
-          bCol *= mix(1.0, 0.74, wetEdge);
+          // Soft wet-edge transition on real shorelines without harsh dark centers
+          float wetEdge = smoothstep(0.65, 1.0, bW);
+          bCol *= mix(1.0, 0.90, wetEdge);
           col = mix(col, bCol, clamp(bW, 0.0, 1.0));
         }
 
@@ -349,11 +349,11 @@ export function createBiomeTerrainMaterial(
             vec3 brightEmerald = vec3(0.46, 0.66, 0.16);
             vec3 sunlitChartreuse = vec3(0.76, 0.78, 0.22);
             vec3 gladeGrass = mix(brightEmerald, sunlitChartreuse, mPatch) * (0.85 + grimeFine.g * 0.35);
-            vec3 warmLeafBed = vec3(0.68, 0.42, 0.14) * (0.82 + grime.r * 0.42);
+            vec3 warmLeafBed = mix(vec3(0.46, 0.44, 0.22), vec3(0.58, 0.40, 0.18), mPatch) * (0.88 + grime.r * 0.28);
             float maskClear = gClear * uGladeGolden * (1.0 - bW) * (1.0 - cliffMask);
             float maskRim = gRim * uGladeGolden * (1.0 - bW) * (1.0 - cliffMask);
-            col = mix(col, gladeGrass, maskClear * 0.78);
-            col = mix(col, warmLeafBed, maskRim * 0.48);
+            col = mix(col, gladeGrass, maskClear * 0.68);
+            col = mix(col, warmLeafBed, maskRim * 0.18);
           }
         }
 

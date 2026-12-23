@@ -160,7 +160,7 @@ function buildPreview(
     undefined,
     waterEdits,
     undefined,
-    area.imageryWater,
+    sliders.autoRivers && sliders.matchRealWidth ? area.imageryWater : undefined,
     riverOverrides,
   );
   area.lastRivers = res.rivers;
@@ -397,7 +397,7 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
         },
         waterEdits,
         area.lastLakes,
-        area.imageryWater,
+        sliders.autoRivers && sliders.matchRealWidth ? area.imageryWater : undefined,
         req.riverOverrides,
       );
 

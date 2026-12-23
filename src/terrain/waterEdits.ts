@@ -777,6 +777,11 @@ export function shapeLakeBanks(
     if (lake.type === 'fillLake' && lake.mask && lake.maskBounds) {
       const mb = lake.maskBounds;
       const outPt = lake.overflowPoint;
+      let wetCount = 0;
+      for (let mi = 0; mi < lake.mask.length; mi++) if (lake.mask[mi] === 1) wetCount++;
+      const cellM = mb.sizeM / Math.max(1, mb.gridSize - 1);
+      const eqRadiusM = Math.sqrt(Math.max(1, wetCount) * cellM * cellM / Math.PI);
+      const lakeBPad = clamp(Math.max(spacingM * 1.15, (4.5 + eqRadiusM * 0.08) * beachMult), 3.0, 28.0 * Math.max(0.5, beachMult));
       for (let z = 0; z < gridSize; z++) {
         const wz = -half + (z / (gridSize - 1)) * sizeM;
         const mz = clamp(Math.round(((wz - mb.minZ) / mb.sizeM) * (mb.gridSize - 1)), 0, mb.gridSize - 1);
@@ -799,11 +804,11 @@ export function shapeLakeBanks(
             }
             if (drySmoothMask) drySmoothMask[idx] = 1;
           }
-          if (beachMult > 0.02 && Math.abs(heights[idx] - levelM) <= bPad * 0.45) {
+          if (beachMult > 0.02 && Math.abs(heights[idx] - levelM) <= lakeBPad * 0.45) {
             const dh = Math.abs(heights[idx] - levelM);
             if (dh < bankDistBest[idx]) {
               bankDistBest[idx] = dh * 1.6;
-              bankMaxWidth[idx] = bPad;
+              bankMaxWidth[idx] = lakeBPad;
               bankRefSpeed[idx] = 0.22;
             }
           }
@@ -822,8 +827,9 @@ export function shapeLakeBanks(
         if (p.z > maxZ) maxZ = p.z;
       }
       const spanR = Math.max(12, Math.hypot(maxX - minX, maxZ - minZ) * 0.42);
+      const pondBPad = clamp(Math.max(spacingM * 1.0, (2.8 + spanR * 0.14) * beachMult), 2.5, Math.max(bPad * 1.6, 18.0));
       const rimWidthM = Math.max(18, spanR * 0.48);
-      const pad = rimWidthM + bPad;
+      const pad = rimWidthM + pondBPad;
       const ix0 = Math.max(0, Math.floor(((minX - pad + half) / sizeM) * (gridSize - 1)));
       const ix1 = Math.min(gridSize - 1, Math.ceil(((maxX + pad + half) / sizeM) * (gridSize - 1)));
       const iz0 = Math.max(0, Math.floor(((minZ - pad + half) / sizeM) * (gridSize - 1)));
@@ -852,9 +858,9 @@ export function shapeLakeBanks(
             heights[idx] = Math.max(lowered, bankRaiseY[idx] > -Infinity ? bankRaiseY[idx] : lowered);
           }
 
-          if (beachMult > 0.02 && edgeDist <= bPad && edgeDist < bankDistBest[idx]) {
+          if (beachMult > 0.02 && edgeDist <= pondBPad && edgeDist < bankDistBest[idx]) {
             bankDistBest[idx] = edgeDist;
-            bankMaxWidth[idx] = bPad;
+            bankMaxWidth[idx] = pondBPad;
             bankRefSpeed[idx] = 0.2;
           }
         }

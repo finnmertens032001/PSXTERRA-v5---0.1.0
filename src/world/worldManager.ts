@@ -155,6 +155,7 @@ export class WorldManager {
     cameraPos: THREE.Vector3,
     origin: WorldOrigin,
     isTerrain: boolean,
+    morningMistEnabled = true,
   ): WorldFrameState {
     this.clock.update(dt);
     const clock = this.clock.getState();
@@ -206,10 +207,19 @@ export class WorldManager {
     this.particles.update(dt, elapsed, lifeOn && this.cfg.ENABLE_PARTICLES, cameraPos, cel.nightFactor, weather);
 
     const waterPts = isTerrain && this.waterSampleProvider ? this.waterSampleProvider() : [];
-    if (isTerrain && lifeOn && waterPts.length > 0) {
-      this.mist.update(elapsed, this.cfg.ENABLE_MORNING_MIST, cel.sunElevationDeg, clock.hour, pal.fog, waterPts, weather);
+    if (isTerrain && lifeOn && waterPts.length > 0 && morningMistEnabled) {
+      this.mist.update(
+        elapsed,
+        this.cfg.ENABLE_MORNING_MIST && morningMistEnabled,
+        cel.sunElevationDeg,
+        clock.hour,
+        pal.fog,
+        waterPts,
+        weather,
+        cameraPos,
+      );
     } else {
-      this.mist.update(elapsed, false, 90, 12, pal.fog, [], weather);
+      this.mist.update(elapsed, false, 90, 12, pal.fog, [], weather, cameraPos);
     }
 
     let waterDistM = Infinity;

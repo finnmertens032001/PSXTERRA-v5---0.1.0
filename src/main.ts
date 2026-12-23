@@ -974,8 +974,9 @@ function renderWorldFrame(dtSim: number): void {
   sharedUniforms.uBaseElevation.value = heightfieldWorld.loadedMap?.minElev ?? 0;
   sharedUniforms.uForestMidRadiusM.value = userOptions.forest.billboardDistM;
 
-  const wf = world.updateFrame(dtSim, elapsed, camera, _playerVec, origin, true);
+  const wf = world.updateFrame(dtSim, elapsed, camera, _playerVec, origin, true, userOptions.picture.morningMist);
   const pal = wf.palette;
+  heightfieldWorld.setWaterLighting(pal.horizon, wf.celestial.nightFactor);
   const fogScale = Math.max(0.25, CONFIG.FOG_DENSITY);
   lastGoldenHourFactor = wf.goldenHourFactor;
   lastSunElevDeg = wf.celestial.sunElevationDeg;

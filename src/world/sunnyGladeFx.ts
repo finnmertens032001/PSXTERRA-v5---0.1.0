@@ -114,12 +114,17 @@ varying vec2 vUv;
 
 void main() {
   vec2 d = (vUv - 0.5) * 2.0;
-  float dist = length(d);
-  // Gentle luminous mist band concentrated in the sunlit basin & inner edge
-  float radial = smoothstep(1.0, 0.18, dist);
-  float wisp = 0.78 + 0.22 * sin(vUv.x * 12.0 + uTime * 0.22) * cos(vUv.y * 10.0 - uTime * 0.17);
-  float alpha = radial * wisp * uIntensity * 0.15;
-  if (alpha < 0.008) discard;
+  vec2 warp = vec2(
+    sin(d.y * 2.6 + uTime * 0.18) * 0.22 + cos(d.x * 3.4 - uTime * 0.12) * 0.14,
+    cos(d.x * 2.8 - uTime * 0.16) * 0.22 + sin(d.y * 3.1 + uTime * 0.14) * 0.14
+  );
+  float dist = length(d + warp);
+  float edge = 1.0 - smoothstep(0.25, 0.92, dist);
+  float w1 = sin((vUv.x * 7.5 + vUv.y * 3.2) + uTime * 0.15) * 0.5 + 0.5;
+  float w2 = cos((vUv.y * 8.2 - vUv.x * 4.4) - uTime * 0.12) * 0.5 + 0.5;
+  float wisp = smoothstep(0.28, 0.88, w1 * 0.6 + w2 * 0.4);
+  float alpha = edge * wisp * uIntensity * 0.06;
+  if (alpha < 0.004) discard;
   gl_FragColor = vec4(uColor, alpha);
 }
 `;

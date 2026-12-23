@@ -118,7 +118,10 @@ export class LoadMapPanel {
     oldData: GeneratedMapData,
     onStatus: (msg: string) => void,
   ): Promise<GeneratedMapData> {
-    const p = oldData.params;
+    const p = {
+      ...oldData.params,
+      autoRivers: (oldData.version ?? 0) >= 9 ? Boolean(oldData.params.autoRivers) : false,
+    };
     const downloaded = await downloadSquareArea(
       p.lat,
       p.lon,

@@ -1,6 +1,6 @@
 /**
- * Low Bayer-dithered dawn mist billboards hovering above valleys and rivers.
- * Smoothly burns off as the morning sun climbs above ~12 deg.
+ * Subtle, low, irregular morning-only mist wisps hovering just over real water surfaces.
+ * Fades smoothly near the camera and when viewed from above so discs/spots never appear.
  */
 
 import * as THREE from 'three';
@@ -8,9 +8,11 @@ import type { WeatherState } from '../weather';
 
 const MIST_VERT = /* glsl */ `
 varying vec2 vUv;
+varying vec3 vWorldPos;
 void main() {
   vUv = uv;
   vec4 wp = instanceMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
   gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
@@ -18,8 +20,11 @@ void main() {
 const MIST_FRAG = /* glsl */ `
 precision highp float;
 uniform float uOpacity;
+uniform float uTime;
 uniform vec3 uColor;
+uniform vec3 uCamPos;
 varying vec2 vUv;
+varying vec3 vWorldPos;
 
 float bayer4(vec2 p) {
   vec2 m = mod(floor(p), 4.0);
@@ -43,10 +48,28 @@ float bayer4(vec2 p) {
 }
 
 void main() {
+  // Irregular multi-lobe organic wisp shape (no circular disc silhouette)
   vec2 d = (vUv - 0.5) * 2.0;
-  float mask = smoothstep(1.0, 0.1, length(d)) * uOpacity;
-  if (mask <= bayer4(gl_FragCoord.xy) * 0.85 + 0.04) discard;
-  gl_FragColor = vec4(uColor, 0.42);
+  vec2 wp = vWorldPos.xz * 0.08;
+  vec2 warp = vec2(
+    sin(d.y * 3.1 + wp.x + uTime * 0.16) * 0.28 + cos(d.x * 2.7 - wp.y) * 0.18,
+    cos(d.x * 3.4 - wp.y + uTime * 0.13) * 0.28 + sin(d.y * 2.5 + wp.x) * 0.18
+  );
+  float dist = length(d + warp);
+  float env = 1.0 - smoothstep(0.18, 0.90, dist);
+  float n1 = sin(vUv.x * 9.0 + wp.x * 1.4 + uTime * 0.22) * 0.5 + 0.5;
+  float n2 = cos(vUv.y * 7.5 - wp.y * 1.6 - uTime * 0.17) * 0.5 + 0.5;
+  float wisp = smoothstep(0.32, 0.88, n1 * 0.55 + n2 * 0.45);
+
+  // Fade near the camera and when looking down from high altitude
+  float camDist = distance(uCamPos, vWorldPos);
+  float nearFade = smoothstep(4.0, 22.0, camDist);
+  float altDelta = uCamPos.y - vWorldPos.y;
+  float aboveFade = 1.0 - smoothstep(14.0, 58.0, altDelta);
+
+  float mask = env * wisp * nearFade * aboveFade * uOpacity;
+  if (mask <= bayer4(gl_FragCoord.xy) * 0.28 + 0.015) discard;
+  gl_FragColor = vec4(uColor, clamp(mask * 0.95, 0.0, 0.24));
 }
 `;
 
@@ -58,13 +81,16 @@ export class MorningMist {
   private readonly maxCount = 24;
 
   constructor(scene: THREE.Scene) {
-    const geo = new THREE.PlaneGeometry(58, 58);
+    // Low, narrow organic ribbon geometry staying comfortably inside water shores
+    const geo = new THREE.PlaneGeometry(28, 20);
     geo.rotateX(-Math.PI / 2);
 
     this.mat = new THREE.ShaderMaterial({
       uniforms: {
         uOpacity: { value: 0 },
+        uTime: { value: 0 },
         uColor: { value: new THREE.Color(0xdce6f0) },
+        uCamPos: { value: new THREE.Vector3() },
       },
       vertexShader: MIST_VERT,
       fragmentShader: MIST_FRAG,
@@ -88,30 +114,45 @@ export class MorningMist {
     fogHex: number,
     waterPoints: ReadonlyArray<{ x: number; y: number; z: number }>,
     weather: WeatherState,
+    cameraPos?: THREE.Vector3,
   ): void {
-    // Strongest around dawn / early morning (4:30 - 9:30), burns off above ~14 deg sun
-    const morningMask = hour >= 3.5 && hour <= 10.5 ? 1 - Math.abs(hour - 6.5) / 4.0 : 0;
-    const elevFade = Math.max(0, Math.min(1, (16 - sunElevDeg) / 14));
-    const opacity = Math.max(0, Math.min(0.62, morningMask * elevFade * 0.72));
+    // Strictly morning only (04:30–09:30, sun between -2° and 14°)
+    const inMorningHours = hour >= 4.5 && hour <= 9.5;
+    const morningMask = inMorningHours ? Math.max(0, 1 - Math.abs(hour - 6.8) / 2.7) : 0;
+    const elevFade =
+      sunElevDeg >= -2 && sunElevDeg <= 14
+        ? Math.max(0, Math.min(1, (14 - sunElevDeg) / 12)) * Math.max(0, Math.min(1, (sunElevDeg + 2) / 4))
+        : 0;
+    const opacity = Math.max(0, Math.min(0.22, morningMask * elevFade * 0.24));
 
-    this.mesh.visible = enabled && opacity > 0.03 && waterPoints.length > 0;
+    this.mesh.visible = enabled && opacity > 0.015 && waterPoints.length > 0;
     if (!this.mesh.visible) {
       this.mesh.count = 0;
       return;
     }
 
     this.mat.uniforms.uOpacity.value = opacity;
-    this.mat.uniforms.uColor.value.setHex(fogHex).lerp(new THREE.Color(0xeaf0f6), 0.4);
+    this.mat.uniforms.uTime.value = elapsed;
+    this.mat.uniforms.uColor.value.setHex(fogHex).lerp(new THREE.Color(0xeaf0f6), 0.35);
+    if (cameraPos) {
+      this.mat.uniforms.uCamPos.value.copy(cameraPos);
+    }
 
     let count = 0;
     const stride = Math.max(1, Math.floor(waterPoints.length / this.maxCount));
     for (let i = 0; i < waterPoints.length && count < this.maxCount; i += stride) {
       const p = waterPoints[i];
-      const drift = Math.sin(elapsed * 0.2 + i) * 6 * weather.windSpeed;
-      _dummy.position.set(p.x + drift * weather.windDirX, p.y + 4.5 + (i % 3) * 2.2, p.z + drift * weather.windDirZ);
-      _dummy.rotation.set(0, i * 0.7, 0);
-      const s = 0.85 + (i % 4) * 0.35;
-      _dummy.scale.set(s, 1, s * 0.8);
+      const drift = Math.sin(elapsed * 0.14 + i * 1.3) * 2.5 * weather.windSpeed;
+      // Hover low (0.55 - 1.85 m) directly above real water surfaces
+      _dummy.position.set(
+        p.x + drift * weather.windDirX,
+        p.y + 0.55 + (i % 3) * 0.65,
+        p.z + drift * weather.windDirZ,
+      );
+      _dummy.rotation.set(0, i * 1.15, 0);
+      const sx = 0.72 + (i % 4) * 0.16;
+      const sz = 0.65 + ((i + 2) % 3) * 0.18;
+      _dummy.scale.set(sx, 1, sz);
       _dummy.updateMatrix();
       this.mesh.setMatrixAt(count, _dummy.matrix);
       count += 1;

@@ -16,6 +16,7 @@ export interface PictureOptions {
   fog: number;         // 0.3 .. 2.0
   clouds: number;      // 0.0 .. 1.0
   timeHour: number;    // 0.0 .. 24.0
+  morningMist: boolean;
 }
 
 export interface ForestOptions {
@@ -128,6 +129,7 @@ export function createDefaultOptions(): GameOptions {
       fog: 1.0,
       clouds: 0.4,
       timeHour: 10.5,
+      morningMist: true,
     },
     forest: {
       quality: 'medium',
@@ -256,6 +258,7 @@ function parseStoredOptions(raw: string, def: GameOptions, migrateV2Defaults: bo
       fog: clampNum(pic?.fog, 0.3, 2.0, def.picture.fog),
       clouds: clampNum(pic?.clouds, 0.0, 1.0, def.picture.clouds),
       timeHour: clampNum(pic?.timeHour, 0.0, 24.0, def.picture.timeHour),
+      morningMist: typeof pic?.morningMist === 'boolean' ? pic.morningMist : def.picture.morningMist,
     },
     forest: {
       quality: isPresetState(fo?.quality) ? fo.quality : def.forest.quality,

@@ -330,7 +330,9 @@ export class Preview3D {
         g = rgb[1];
         b = rgb[2];
       } else {
-        const base = BIOME_FLAT_COLORS[(preview.biomeMask[i] as BiomeCode) ?? 0] ?? BIOME_FLAT_COLORS[0];
+        const rawCode = (preview.biomeMask[i] as BiomeCode) ?? 0;
+        const safeCode = (rawCode === BIOME_WATER && Number.isNaN(wSurf) ? 2 : rawCode) as BiomeCode;
+        const base = BIOME_FLAT_COLORS[safeCode] ?? BIOME_FLAT_COLORS[0];
         r = base[0];
         g = base[1];
         b = base[2];

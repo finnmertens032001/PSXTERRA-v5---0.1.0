@@ -113,7 +113,7 @@ describe('heightmap-only map pipeline & automatic hydrology', () => {
 
     const res = buildRiversAndCarve(
       analysis, orig, biome, g, sizeM, spacingM, 420, 820,
-      { ...DEFAULT_MAP_SLIDERS, riverDensity: 1.4, erosionStrength: 1.4, beachWidth: 1.6 },
+      { ...DEFAULT_MAP_SLIDERS, autoRivers: true, riverDensity: 1.4, erosionStrength: 1.4, beachWidth: 1.6 },
     );
     expect(res.rivers.length).toBeGreaterThan(0);
 
@@ -465,7 +465,7 @@ describe('heightmap-only map pipeline & automatic hydrology', () => {
       }
     }
 
-    const density2Sliders = { ...DEFAULT_MAP_SLIDERS, riverDensity: 2.0, riverWidth: 0.5, erosionStrength: 1.2 };
+    const density2Sliders = { ...DEFAULT_MAP_SLIDERS, autoRivers: true, riverDensity: 2.0, riverWidth: 0.5, erosionStrength: 1.2 };
     const prevRes = buildRiversAndCarve(
       analysis, origPrev, biomePrev, prevN, sizeM, prevSpacing, 200, 900, density2Sliders,
     );

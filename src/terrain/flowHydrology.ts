@@ -53,7 +53,7 @@ import {
   markAndCarveLakeBeds,
   shapeLakeBanks,
 } from './waterEdits';
-import { buildUnifiedWaterField } from './waterSdf';
+import { buildUnifiedWaterField, WATER_SDF_INF } from './waterSdf';
 import { buildSparseWaterTiles, MIN_VISIBLE_RIVER_WIDTH_M, WATER_EDGE_TUCK_M } from './waterTiles';
 
 // 8-connected D8 neighbor offsets (index 0..7)
@@ -738,6 +738,73 @@ export function extractRiverPaths(
 }
 
 /**
+ * Removes tiny (< minAreaM2) or ultra-shallow (< minDepthM) isolated standing water
+ * components so puddles never leave dark spots or sandy rings behind.
+ * Restores removed puddle cells back to their unmodified base terrain heights.
+ */
+function filterSmallShallowPuddles(
+  waterSurface: Float32Array,
+  waterDepth: Float32Array,
+  waterSpeed: Float32Array,
+  heights: Float32Array,
+  baseHeights: Float32Array,
+  isWet: Uint8Array,
+  wetRiverId: Int32Array,
+  gridSize: number,
+  spacingM: number,
+  minAreaM2 = 300,
+  minDepthM = 0.3,
+): void {
+  const total = gridSize * gridSize;
+  const cellAreaM2 = spacingM * spacingM;
+  const visited = new Uint8Array(total);
+  const comp: number[] = [];
+
+  for (let i = 0; i < total; i++) {
+    if (!isWet[i] || visited[i]) continue;
+    // BFS 4-connected water component using comp directly as the unbounded queue
+    comp.length = 0;
+    let compHead = 0;
+    visited[i] = 1;
+    comp.push(i);
+    let hasRiver = wetRiverId[i] !== -1;
+    let maxDepth = Math.max(0, Number.isFinite(waterSurface[i]) ? waterSurface[i] - heights[i] : 0, waterDepth[i]);
+
+    while (compHead < comp.length) {
+      const idx = comp[compHead++];
+      const x = idx % gridSize;
+      const z = (idx / gridSize) | 0;
+      const checkNb = (ni: number) => {
+        if (!isWet[ni] || visited[ni]) return;
+        visited[ni] = 1;
+        comp.push(ni);
+        if (wetRiverId[ni] !== -1) hasRiver = true;
+        const dHere = Math.max(0, Number.isFinite(waterSurface[ni]) ? waterSurface[ni] - heights[ni] : 0, waterDepth[ni]);
+        if (dHere > maxDepth) maxDepth = dHere;
+      };
+      if (x > 0) checkNb(idx - 1);
+      if (x + 1 < gridSize) checkNb(idx + 1);
+      if (z > 0) checkNb(idx - gridSize);
+      if (z + 1 < gridSize) checkNb(idx + gridSize);
+    }
+
+    // Never cull explicit river channels; cull tiny/shallow standing puddles
+    if (hasRiver) continue;
+    const areaM2 = comp.length * cellAreaM2;
+    if (areaM2 < minAreaM2 || maxDepth < minDepthM) {
+      for (let k = 0; k < comp.length; k++) {
+        const ci = comp[k];
+        isWet[ci] = 0;
+        waterSurface[ci] = Number.NaN;
+        waterDepth[ci] = 0;
+        waterSpeed[ci] = 0;
+        heights[ci] = baseHeights[ci];
+      }
+    }
+  }
+}
+
+/**
  * Applies non-cumulative height sliders, simplified stream-power river/valley erosion,
  * and computes smooth beaches & banks (gravel, sand, mud, rock, reeds) for ALL water types.
  */
@@ -795,7 +862,7 @@ export function buildRiversAndCarve(
   } else {
     const autoRivers =
       precomputedRivers ??
-      (analysis
+      (sliders.autoRivers && analysis
         ? extractRiverPaths(
             analysis,
             sizeM,
@@ -804,7 +871,7 @@ export function buildRiversAndCarve(
             minElev,
             maxElev,
             sliders,
-            imageryWater,
+            sliders.matchRealWidth ? imageryWater : undefined,
             riverOverrides,
           )
         : []);
@@ -844,6 +911,35 @@ export function buildRiversAndCarve(
     }
   }
   onProgress?.(0.32);
+
+  // Fast dry path: ZERO water sources -> untouched terrain heights, zero banks, zero SDF/tiles
+  if (rivers.length === 0 && lakes.length === 0 && seaLevelY === null) {
+    const sdfSize = Math.min(gridSize, 320);
+    const waterSdf = new Float32Array(sdfSize * sdfSize).fill(WATER_SDF_INF);
+    const waterSdfLevel = new Float32Array(sdfSize * sdfSize).fill(Number.NaN);
+    onProgress?.(1.0);
+    return {
+      rivers: [],
+      lakes: [],
+      editMetas,
+      heights,
+      waterDepth,
+      waterSurface,
+      waterSdfSize: sdfSize,
+      waterSdf,
+      waterSdfLevel,
+      waterTileMeta: undefined,
+      waterTiles: [],
+      bankMask,
+      bankWeight,
+      outMin: Number.isFinite(outMin) ? outMin : minElev,
+      outMax: Number.isFinite(outMax) ? outMax : maxElev,
+      seaLevelY: null,
+    };
+  }
+
+  // Snapshot unmodified slider-transformed heights so culled puddles restore cleanly
+  const baseHeights = new Float32Array(heights);
 
   // 3. TWO-PASS CARVING & BANK SHAPING (Pass A: ALL water beds first; Pass B: dry banks ONLY)
   const erosion = clamp(sliders.erosionStrength, 0, 2.5);
@@ -1086,6 +1182,21 @@ export function buildRiversAndCarve(
     }
   }
 
+  // Filter out tiny/shallow puddles (< 300 m² or < 0.3 m deep) before any shore shaping or SDF building
+  filterSmallShallowPuddles(
+    waterSurface,
+    waterDepth,
+    waterSpeed,
+    heights,
+    baseHeights,
+    isWet,
+    wetRiverId,
+    gridSize,
+    spacingM,
+    300,
+    0.3,
+  );
+
   onProgress?.(0.62);
 
   // ---- PASS B: Closest-river bank & valley apron shaping for DRY cells ONLY ----
@@ -1323,10 +1434,19 @@ export function buildRiversAndCarve(
         }
       }
 
-      // Sea/lake shoreline weight
+      // Sea/lake shoreline weight (only when real adjacent wet water exists nearby)
       if (seaLevelY !== null && beachMult > 0.02) {
         const dh = heights[idx] - seaLevelY;
-        if (dh >= -seaVertBand * 0.8 && dh <= seaVertBand) {
+        const nearRetainedSea =
+          (x > 0 && isWet[idx - 1]) ||
+          (x + 1 < gridSize && isWet[idx + 1]) ||
+          (z > 0 && isWet[idx - gridSize]) ||
+          (z + 1 < gridSize && isWet[idx + gridSize]) ||
+          (x > 1 && isWet[idx - 2]) ||
+          (x + 2 < gridSize && isWet[idx + 2]) ||
+          (z > 1 && isWet[idx - gridSize * 2]) ||
+          (z + 2 < gridSize && isWet[idx + gridSize * 2]);
+        if (nearRetainedSea && dh >= -seaVertBand * 0.8 && dh <= seaVertBand) {
           const w = 1 - smoothstep(0, seaVertBand, Math.abs(dh));
           if (w > bestW) {
             bestW = w;

@@ -77,7 +77,7 @@ function biomeBaseRgb(biome: number): [number, number, number] {
     case BIOME_SAND:
       return [142, 128, 96];
     case BIOME_WATER:
-      return [48, 78, 92];
+      return [86, 104, 56]; // Never tint dry outer land blue from imagery water flags
     default: // grass / meadow
       return [86, 104, 56];
   }
@@ -302,7 +302,7 @@ export function buildOuterLandscape(p: BuildOuterLandscapeParams): OuterLandscap
       const ez = clamp(Math.round(v * (ecoSize - 1)), 0, ecoSize - 1);
       fVal = Math.max(fVal, ecoRgba[(ez * ecoSize + ex) * 4 + 3]);
     }
-    outF[idx] = bCode === BIOME_WATER ? 0 : fVal;
+    outF[idx] = fVal;
 
     // Look slightly inward (~0..28 m) for exiting river/lake surface height
     let wy = NaN;
@@ -364,21 +364,23 @@ export function buildOuterLandscape(p: BuildOuterLandscapeParams): OuterLandscap
         h = lerp(innerEdgeH, h, blendT);
       }
 
-      // Coarse basin rivers & lakes continuation from FlowAnalysis
+      // Coarse basin rivers & lakes continuation ONLY when auto rivers are explicitly enabled
       if (distOut > 0) {
-        const accum = sampleFloatBilinear(flowAnalysis.accumCells, flowAnalysis.size, flowAnalysis.spanM, wx, wz);
-        const filled = transformElevWithSliders(
-          sampleFloatBilinear(flowAnalysis.filledDem, flowAnalysis.size, flowAnalysis.spanM, wx, wz),
-          rawMin,
-          rawMax,
-          sliders,
-        );
-        const isBasinLake = filled - h > 3.5 && accum > 18;
-        if (isBasinLake) {
-          outerWater[idx] = filled - 0.35;
-        } else if (accum >= majorRiverAccum) {
-          outerWater[idx] = h + 0.6;
-          h -= 1.2;
+        if (sliders.autoRivers) {
+          const accum = sampleFloatBilinear(flowAnalysis.accumCells, flowAnalysis.size, flowAnalysis.spanM, wx, wz);
+          const filled = transformElevWithSliders(
+            sampleFloatBilinear(flowAnalysis.filledDem, flowAnalysis.size, flowAnalysis.spanM, wx, wz),
+            rawMin,
+            rawMax,
+            sliders,
+          );
+          const isBasinLake = filled - h > 3.5 && accum > 18;
+          if (isBasinLake) {
+            outerWater[idx] = filled - 0.35;
+          } else if (accum >= majorRiverAccum) {
+            outerWater[idx] = h + 0.6;
+            h -= 1.2;
+          }
         }
         if (seaLevelY !== null && h <= seaLevelY + 0.4) {
           const prevW = outerWater[idx];

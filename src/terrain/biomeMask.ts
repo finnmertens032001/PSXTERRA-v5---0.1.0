@@ -222,9 +222,6 @@ function fillUnknownBiomeAndTint(
       if (slopeDeg > 26 || (altNorm > 0.92 && slopeDeg > 16)) {
         biome[idx] = BIOME_ROCK;
         tintRgb[idx * 3] = 128; tintRgb[idx * 3 + 1] = 124; tintRgb[idx * 3 + 2] = 118;
-      } else if (altNorm < 0.04) {
-        biome[idx] = BIOME_SAND;
-        tintRgb[idx * 3] = 186; tintRgb[idx * 3 + 1] = 172; tintRgb[idx * 3 + 2] = 132;
       } else {
         biome[idx] = BIOME_GRASS;
         tintRgb[idx * 3] = 104; tintRgb[idx * 3 + 1] = 126; tintRgb[idx * 3 + 2] = 72;
@@ -362,7 +359,11 @@ export function buildBiomeAndColorTemplate(
         }
       }
 
-      if (isRoadLikeLine(tplLum, tplSat, tplSize, x, z) || isBuildingLikePatch(r, g, b, lum, sat, slopeDeg, localVar * 0.5)) {
+      if (
+        waterDetectMask[idx] === 1 ||
+        isRoadLikeLine(tplLum, tplSat, tplSize, x, z) ||
+        isBuildingLikePatch(r, g, b, lum, sat, slopeDeg, localVar * 0.5)
+      ) {
         tplBiome[idx] = BIOME_UNKNOWN;
       } else {
         tplBiome[idx] = classifyLandPixel(r, g, b, slopeDeg);

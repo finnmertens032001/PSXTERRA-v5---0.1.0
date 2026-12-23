@@ -379,6 +379,15 @@ export class OptionsPanel {
           p.timeHour = v;
           this.emitLive({ timeChanged: true });
         }),
+        this.makeToggleRow(
+          'Morning Mist',
+          p.morningMist,
+          (on) => {
+            p.morningMist = on;
+            this.emitLive();
+          },
+          'Soft low wisps over real water during early morning only',
+        ),
       );
       return;
     }

@@ -184,7 +184,7 @@ describe('outer landscape builder & persistence', () => {
     }
   });
 
-  it('round-trips MAP_DATA_VERSION 8 and outerLandscape through .psxmap serialization', () => {
+  it('round-trips MAP_DATA_VERSION 9 and outerLandscape through .psxmap serialization', () => {
     const f = makeFixtureMap(1600, 33);
     const outer = buildOuterLandscape({
       flowAnalysis: makeFlowAnalysis(32, 24000),
@@ -272,11 +272,11 @@ describe('outer landscape builder & persistence', () => {
       maxElev: data.maxElev,
     };
 
-    expect(MAP_DATA_VERSION).toBe(8);
+    expect(MAP_DATA_VERSION).toBe(9);
     const json = JSON.stringify(serializeMapPayload(meta, data));
     const parsed = deserializeMapPayload(json);
 
-    expect(parsed.importedVersion).toBe(8);
+    expect(parsed.importedVersion).toBe(9);
     expect(parsed.data.outerLandscape).toBeDefined();
     expect(parsed.data.outerLandscape!.extentM).toBe(OUTER_EXTENT_M);
     expect(parsed.data.outerLandscape!.gridSize).toBe(OUTER_GRID_SIZE);

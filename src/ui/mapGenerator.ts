@@ -67,6 +67,9 @@ export class MapGeneratorScreen {
   private readonly sizeCtrl: SliderControl;
   private readonly seaToggle: HTMLInputElement;
   private readonly seaCtrl: SliderControl;
+  private readonly autoRiversToggle: HTMLInputElement;
+  private readonly matchWidthChk: HTMLInputElement;
+  private readonly riverCtrls: SliderControl[] = [];
   private readonly startBtn: HTMLButtonElement;
   private readonly saveBtn: HTMLButtonElement;
 
@@ -393,11 +396,23 @@ export class MapGeneratorScreen {
       return `${v.toFixed(2)}×`;
     });
 
-    // Rivers & Banks divider
-    const rHead = document.createElement('div');
-    rHead.className = 'mt-1 border-t border-[#3b362b] pt-2 text-[10px] font-bold uppercase tracking-widest text-[#8dbbe0]';
-    rHead.textContent = 'Automatic Rivers & Banks';
-    scrollWrap.appendChild(rHead);
+    // Rivers & Banks divider + opt-in Auto rivers toggle (default OFF)
+    const rHeadRow = document.createElement('div');
+    rHeadRow.className = 'mt-1 flex items-center justify-between border-t border-[#3b362b] pt-2';
+    const rHead = document.createElement('span');
+    rHead.className = 'text-[10px] font-bold uppercase tracking-widest text-[#8dbbe0]';
+    rHead.textContent = 'Automatic Rivers';
+    const autoWrap = document.createElement('label');
+    autoWrap.className = 'flex cursor-pointer items-center gap-1.5 text-[10px] uppercase tracking-wider text-[#e2dac6]';
+    this.autoRiversToggle = document.createElement('input');
+    this.autoRiversToggle.type = 'checkbox';
+    this.autoRiversToggle.checked = this.sliders.autoRivers;
+    this.autoRiversToggle.className = 'cursor-pointer accent-[#d8a760]';
+    const autoTxt = document.createElement('span');
+    autoTxt.textContent = 'Auto rivers';
+    autoWrap.append(this.autoRiversToggle, autoTxt);
+    rHeadRow.append(rHead, autoWrap);
+    scrollWrap.appendChild(rHeadRow);
 
     // Match real satellite water width toggle (water detection only, never displayed)
     const matchRow = document.createElement('label');
@@ -407,7 +422,8 @@ export class MapGeneratorScreen {
     const matchChk = document.createElement('input');
     matchChk.type = 'checkbox';
     matchChk.checked = this.sliders.matchRealWidth;
-    matchChk.className = 'cursor-pointer accent-[#d8a760]';
+    matchChk.className = 'cursor-pointer accent-[#d8a760] disabled:opacity-40';
+    this.matchWidthChk = matchChk;
     matchChk.addEventListener('change', () => {
       this.sliders.matchRealWidth = matchChk.checked;
       this.requestLivePreview();
@@ -415,36 +431,58 @@ export class MapGeneratorScreen {
     matchRow.append(matchLbl, matchChk);
     scrollWrap.appendChild(matchRow);
 
-    this.makeSlider(scrollWrap, 'River Density', 0, 2.0, 0.05, this.sliders.riverDensity, (v) => {
-      this.sliders.riverDensity = v;
+    const syncAutoRiverState = () => {
+      const on = this.sliders.autoRivers;
+      this.matchWidthChk.disabled = !on;
+      matchRow.classList.toggle('opacity-40', !on);
+      matchRow.classList.toggle('cursor-not-allowed', !on);
+      for (const ctrl of this.riverCtrls) {
+        ctrl.input.disabled = !on;
+        const wrap = ctrl.input.parentElement;
+        if (wrap) wrap.classList.toggle('opacity-40', !on);
+      }
+    };
+
+    this.autoRiversToggle.addEventListener('change', () => {
+      this.sliders.autoRivers = this.autoRiversToggle.checked;
+      syncAutoRiverState();
       this.requestLivePreview();
-      return v <= 0.02 ? 'OFF' : `${v.toFixed(2)}×`;
     });
-    this.makeSlider(scrollWrap, 'Main River Width', 40, 2000, 10, this.sliders.mainRiverWidthM, (v) => {
-      this.sliders.mainRiverWidthM = v;
-      this.requestLivePreview();
-      return `${Math.round(v)} m`;
-    }, 'For main rivers (200–600 m default, up to 2000 m)');
-    this.makeSlider(scrollWrap, 'River Width Scale', 0.2, 3.0, 0.05, this.sliders.riverWidth, (v) => {
-      this.sliders.riverWidth = v;
-      this.requestLivePreview();
-      return `${v.toFixed(2)}×`;
-    });
-    this.makeSlider(scrollWrap, 'River Depth', 0.2, 3.0, 0.05, this.sliders.riverDepth, (v) => {
-      this.sliders.riverDepth = v;
-      this.requestLivePreview();
-      return `${v.toFixed(2)}×`;
-    });
-    this.makeSlider(scrollWrap, 'Erosion Strength', 0, 2.5, 0.05, this.sliders.erosionStrength, (v) => {
-      this.sliders.erosionStrength = v;
-      this.requestLivePreview();
-      return `${v.toFixed(2)}×`;
-    });
-    this.makeSlider(scrollWrap, 'Meandering', 0, 2.0, 0.05, this.sliders.meandering, (v) => {
-      this.sliders.meandering = v;
-      this.requestLivePreview();
-      return `${v.toFixed(2)}×`;
-    });
+
+    this.riverCtrls.push(
+      this.makeSlider(scrollWrap, 'River Density', 0, 2.0, 0.05, this.sliders.riverDensity, (v) => {
+        this.sliders.riverDensity = v;
+        this.requestLivePreview();
+        return v <= 0.02 ? 'OFF' : `${v.toFixed(2)}×`;
+      }),
+      this.makeSlider(scrollWrap, 'Main River Width', 40, 2000, 10, this.sliders.mainRiverWidthM, (v) => {
+        this.sliders.mainRiverWidthM = v;
+        this.requestLivePreview();
+        return `${Math.round(v)} m`;
+      }, 'For main rivers (200–600 m default, up to 2000 m)'),
+      this.makeSlider(scrollWrap, 'River Width Scale', 0.2, 3.0, 0.05, this.sliders.riverWidth, (v) => {
+        this.sliders.riverWidth = v;
+        this.requestLivePreview();
+        return `${v.toFixed(2)}×`;
+      }),
+      this.makeSlider(scrollWrap, 'River Depth', 0.2, 3.0, 0.05, this.sliders.riverDepth, (v) => {
+        this.sliders.riverDepth = v;
+        this.requestLivePreview();
+        return `${v.toFixed(2)}×`;
+      }),
+      this.makeSlider(scrollWrap, 'Erosion Strength', 0, 2.5, 0.05, this.sliders.erosionStrength, (v) => {
+        this.sliders.erosionStrength = v;
+        this.requestLivePreview();
+        return `${v.toFixed(2)}×`;
+      }),
+      this.makeSlider(scrollWrap, 'Meandering', 0, 2.0, 0.05, this.sliders.meandering, (v) => {
+        this.sliders.meandering = v;
+        this.requestLivePreview();
+        return `${v.toFixed(2)}×`;
+      }),
+    );
+    syncAutoRiverState();
+
     this.makeSlider(scrollWrap, 'Beach Width', 0, 3.0, 0.05, this.sliders.beachWidth, (v) => {
       this.sliders.beachWidth = v;
       this.requestLivePreview();

@@ -834,8 +834,11 @@ export function getBiomeViewColor(
   edgeFactor01: number,
   isWater: boolean,
 ): readonly [number, number, number] {
-  if (isWater || biome === BIOME_WATER) {
+  if (isWater) {
     return [44, 98, 156];
+  }
+  if (biome === BIOME_WATER) {
+    return [132, 154, 82];
   }
   if (bankWeight01 > 0.42) {
     if (bank === BANK_SAND) return [202, 182, 128];
@@ -952,12 +955,12 @@ export function computeMapEcology(opts: {
       const i = z * n + x;
       const b = biomeMask[si];
       const wSurf = activeWaterSurface ? activeWaterSurface[si] : NaN;
-      const isWater = b === BIOME_WATER || !Number.isNaN(wSurf);
+      const isWater = Number.isFinite(wSurf);
       elevArr[i] = heights[si];
       bankArr[i] = bankMask[si];
       bankWArr[i] = bankWeight[si];
       isWaterArr[i] = isWater ? 1 : 0;
-      rawBiome[i] = isWater ? BIOME_WATER : b;
+      rawBiome[i] = isWater ? BIOME_WATER : (b === BIOME_WATER ? BIOME_GRASS : b);
       if (isWater || bankWeight[si] > 60) {
         protectedMask[i] = 1;
       }
