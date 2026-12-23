@@ -13,7 +13,6 @@ import {
   MAP_DATA_VERSION,
 } from '../terrain/mapTypes';
 import { buildOuterLandscape } from '../terrain/outerLandscapeBuilder';
-import { createDefaultOptions, loadOptions } from '../storage/optionsStore';
 import { computeMapEcology, getBiomeViewColor } from '../world/biomeEcology';
 
 function makeSlopedFlowAnalysis(size = 48, spanM = 20000) {
@@ -29,8 +28,8 @@ function makeSlopedFlowAnalysis(size = 48, spanM = 20000) {
 }
 
 describe('Opt-in water defaults, clearing fixes, and puddle filtering', () => {
-  it('bumps MAP_DATA_VERSION to 9 and defaults autoRivers & seaLevelEnabled to OFF', () => {
-    expect(MAP_DATA_VERSION).toBe(9);
+  it('tracks MAP_DATA_VERSION = 10 and defaults autoRivers & seaLevelEnabled to OFF', () => {
+    expect(MAP_DATA_VERSION).toBe(10);
     expect(DEFAULT_MAP_SLIDERS.autoRivers).toBe(false);
     expect(DEFAULT_MAP_SLIDERS.seaLevelEnabled).toBe(false);
   });
@@ -219,46 +218,6 @@ describe('Opt-in water defaults, clearing fixes, and puddle filtering', () => {
       expect(offRes.heights[i]).toBe(orig[i]);
       expect(Number.isNaN(offRes.waterSurface[i])).toBe(true);
       expect(offRes.bankWeight[i]).toBe(0);
-    }
-  });
-
-  it('persists morningMist option without resetting saved fog or viewDistanceM', () => {
-    const def = createDefaultOptions();
-    expect(def.picture.morningMist).toBe(true);
-
-    const store = new Map<string, string>();
-    const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
-    Object.defineProperty(globalThis, 'localStorage', {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => void store.set(k, v),
-        removeItem: (k: string) => void store.delete(k),
-        clear: () => store.clear(),
-      },
-    });
-    try {
-      store.set('rtw_psx_options_v3', JSON.stringify({
-        version: 2,
-        graphics: { viewDistanceM: 7400 },
-        picture: { fog: 0.75 },
-      }));
-      const parsed = loadOptions();
-      expect(parsed.picture.morningMist).toBe(true);
-      expect(parsed.picture.fog).toBe(0.75);
-      expect(parsed.graphics.viewDistanceM).toBe(7400);
-
-      store.set('rtw_psx_options_v3', JSON.stringify({
-        ...def,
-        picture: { ...def.picture, morningMist: false },
-      }));
-      expect(loadOptions().picture.morningMist).toBe(false);
-    } finally {
-      if (prevStorage === undefined) {
-        delete (globalThis as { localStorage?: Storage }).localStorage;
-      } else {
-        Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
-      }
     }
   });
 });

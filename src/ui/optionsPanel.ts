@@ -379,15 +379,6 @@ export class OptionsPanel {
           p.timeHour = v;
           this.emitLive({ timeChanged: true });
         }),
-        this.makeToggleRow(
-          'Morning Mist',
-          p.morningMist,
-          (on) => {
-            p.morningMist = on;
-            this.emitLive();
-          },
-          'Soft low wisps over real water during early morning only',
-        ),
       );
       return;
     }
@@ -420,8 +411,8 @@ export class OptionsPanel {
           this.draft.preset = 'custom';
           this.emitLive();
         }),
-        this.makeSliderRow('Billboard Distance', 200, 900, 10, f.billboardDistM, (v) => `${Math.round(v)} m`, (v) => {
-          f.billboardDistM = Math.max(f.fullTreeDistM + 60, v);
+        this.makeSliderRow('Billboard Distance', 500, 900, 10, f.billboardDistM, (v) => `${Math.round(v)} m`, (v) => {
+          f.billboardDistM = Math.max(500, f.fullTreeDistM + 60, v);
           if (f.farForestDistM < f.billboardDistM + 150) f.farForestDistM = Math.min(8000, f.billboardDistM + 150);
           f.quality = 'custom';
           this.draft.preset = 'custom';

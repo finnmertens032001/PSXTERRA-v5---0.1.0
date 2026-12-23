@@ -1,7 +1,7 @@
 /**
  * OSM water system: scrolling pixel-wave ribbons for rivers/streams and flat
  * textured polygons for lakes with sky/horizon reflection tint, dithered sparkling
- * sun glints, and shoreline foam edges. Exposes sample points for mist/fireflies/audio.
+ * sun glints, and shoreline foam edges. Exposes sample points for fireflies/audio.
  */
 
 import * as THREE from 'three';

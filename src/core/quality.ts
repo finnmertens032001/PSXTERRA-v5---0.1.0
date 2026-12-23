@@ -1,7 +1,7 @@
 /**
  * Automatic quality fallback tracker.
  * Shed order (cheapest visual impact first):
- *   1. Life effects (birds/particles/mist/smoke) -> OFF (gently trims forest density)
+ *   1. Life effects (birds/particles/smoke) -> OFF (gently trims forest density)
  *   2. Cloud detail (2 -> 1 -> 0)
  *   3. Shadows (REAL -> BLOB -> OFF) (trims forest density & ring radius)
  *   4. Draw distance radius (further trims forest density & radius)

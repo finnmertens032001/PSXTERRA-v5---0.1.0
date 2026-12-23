@@ -6,6 +6,11 @@
 import { clamp, lerp, smoothstep } from '../core/math';
 import { fbm2D, hash1D } from '../core/noise';
 import {
+  computeAlpineZoneWeights,
+  computeLocalTreeLineM,
+  sampleKrummholzPatchNoise,
+} from './alpineZones';
+import {
   BANK_GRAVEL,
   BANK_MUD,
   BANK_REEDS,
@@ -1063,11 +1068,12 @@ export function computeMapEcology(opts: {
         continue;
       }
 
+      const localTl = computeLocalTreeLineM(wx, wz, treeLineM, seed, northArr[i], 0);
       if (
         b === BIOME_FOREST &&
         wDist[i] > 6 * scale &&
         bankWArr[i] <= 95 &&
-        elevArr[i] < treeLineM &&
+        elevArr[i] < localTl * 0.99 &&
         slopeDeg < 32
       ) {
         isForest[i] = 1;
@@ -1095,7 +1101,10 @@ export function computeMapEcology(opts: {
       const b = warpedBiomeMask[i];
       const slopeDeg = slopeArr[i];
       const northFacing = northArr[i];
-      const altRatio = elevArr[i] / Math.max(100, treeLineM);
+      const localTl = computeLocalTreeLineM(wx, wz, treeLineM, seed, northFacing, 0);
+      const krummholzN = sampleKrummholzPatchNoise(wx, wz, seed);
+      const zones = computeAlpineZoneWeights(elevArr[i], localTl, krummholzN);
+      const altRatio = zones.altRatio;
       const sd = signedEdgeDistM[i];
 
       // Mark Sunny Glades explicitly
@@ -1175,16 +1184,46 @@ export function computeMapEcology(opts: {
       const profile = computeForestEdgeProfile(sd, edgeWidthM, meadowGroupNoise, scale);
 
       if (isForest[i]) {
-        forestTypes[i] = getDominantForestType(tmpW);
-        const df = clamp(profile.densityFactor * slopeEase, 0, 1);
-        const hf = clamp(profile.heightFactor * lerp(0.75, 1.0, slopeEase), 0.16, 1.0);
-        const sf = clamp(profile.shrubFactor * slopeEase, 0.12, 1.0);
+        const isKrummholz = zones.subalpine > 0.35 && zones.dwarfPinePatch > 0.24 && zones.altRatio >= 0.88;
+        forestTypes[i] = isKrummholz ? FOREST_TYPE_ALPINE : getDominantForestType(tmpW);
+        const df = clamp(
+          profile.densityFactor * slopeEase * (isKrummholz ? lerp(0.32, 0.72, zones.dwarfPinePatch) : zones.tallTreeDensityScale),
+          0,
+          1,
+        );
+        const hf = clamp(
+          profile.heightFactor * lerp(0.75, 1.0, slopeEase) * (isKrummholz ? 0.55 : zones.spruceHeightScale),
+          0.16,
+          1.0,
+        );
+        const sf = clamp(Math.max(profile.shrubFactor, zones.subalpine * 0.85) * slopeEase, 0.12, 1.0);
         edgeFactor[i] = Math.round(df * 255);
         heightFactor[i] = Math.round(hf * 255);
         shrubFactor[i] = Math.round(sf * 255);
         // Alpha encodes forest/apron ground blending weight (1 inside core, soft fade near edge)
         ecoRgba[i * 4 + 3] = Math.round(clamp(smoothstep(-0.2, 0.85, sd / Math.max(12, edgeWidthM * 0.45)) * 0.88 + 0.12, 0, 1) * 255);
-      } else if (b === BIOME_ROCK && wDist[i] >= 6 * scale && bankWArr[i] <= 90 && elevArr[i] < treeLineM && slopeDeg < 31) {
+      } else if (
+        zones.dwarfPinePatch > 0.20 &&
+        wDist[i] >= 6 * scale &&
+        bankWArr[i] <= 95 &&
+        slopeDeg < 33 &&
+        (b === BIOME_GRASS || b === BIOME_SOIL || b === BIOME_ROCK || b === BIOME_FOREST)
+      ) {
+        // Subalpine krummholz dwarf mountain pine patches creeping across & just above the wavy treeline
+        forestTypes[i] = FOREST_TYPE_ALPINE;
+        const f = clamp(zones.dwarfPinePatch * 0.62 * clamp((33 - slopeDeg) / 14, 0, 1), 0.08, 0.62);
+        edgeFactor[i] = Math.round(f * 255);
+        heightFactor[i] = Math.round(clamp(0.24 + zones.dwarfPinePatch * 0.34, 0.22, 0.58) * 255);
+        shrubFactor[i] = Math.round(clamp(0.55 + zones.subalpine * 0.35, 0.45, 0.92) * 255);
+        ecoRgba[i * 4 + 3] = Math.round(clamp(f * 0.65, 0, 1) * 255);
+      } else if (zones.alpine > 0.25 && zones.dwarfPinePatch <= 0.20) {
+        // Alpine & summit meadow: zero tall trees, lively shrub/moss/grass ground cover
+        forestTypes[i] = FOREST_TYPE_NONE;
+        edgeFactor[i] = 0;
+        heightFactor[i] = 0;
+        shrubFactor[i] = Math.round(clamp(0.58 + zones.subalpine * 0.22, 0.42, 0.86) * 255);
+        ecoRgba[i * 4 + 3] = 0;
+      } else if (b === BIOME_ROCK && wDist[i] >= 6 * scale && bankWArr[i] <= 90 && elevArr[i] < localTl && slopeDeg < 31) {
         // Gentle sub-treeline rocky benches: sparse wind-swept pines/krummholz blending into meadow/forest
         const pocket = fbm2D(wx * (0.0038 / Math.max(0.35, scale)), wz * (0.0038 / Math.max(0.35, scale)), 3, seed + 7309);
         if (pocket > 0.36) {
@@ -1197,16 +1236,16 @@ export function computeMapEcology(opts: {
         } else {
           ecoRgba[i * 4 + 3] = 0;
         }
-      } else if ((b === BIOME_GRASS || b === BIOME_SOIL) && wDist[i] >= 6 * scale && bankWArr[i] <= 95 && elevArr[i] < treeLineM) {
+      } else if ((b === BIOME_GRASS || b === BIOME_SOIL) && wDist[i] >= 6 * scale && bankWArr[i] <= 95 && elevArr[i] < localTl) {
         // Outer sapling/shrub apron + lone trees & small groups in the open meadow
-        const df = clamp(profile.densityFactor * slopeEase, 0, 0.22);
-        const hf = clamp(profile.heightFactor, 0.16, 0.80);
-        const sf = clamp(profile.shrubFactor * slopeEase, 0.18, 0.88);
+        const df = clamp(profile.densityFactor * slopeEase * zones.tallTreeDensityScale, 0, 0.22);
+        const hf = clamp(profile.heightFactor * zones.spruceHeightScale, 0.16, 0.80);
+        const sf = clamp(Math.max(profile.shrubFactor, zones.subalpine * 0.78) * slopeEase, 0.18, 0.88);
         edgeFactor[i] = Math.round(df * 255);
         heightFactor[i] = Math.round(hf * 255);
         shrubFactor[i] = Math.round(sf * 255);
         // Riparian fringe hint right near calm moist banks
-        if (wDist[i] <= 22 * scale && elevArr[i] < treeLineM * 0.72) {
+        if (wDist[i] <= 22 * scale && elevArr[i] < localTl * 0.72) {
           forestTypes[i] = FOREST_TYPE_RIPARIAN;
         } else if (df > 0.01) {
           forestTypes[i] = getDominantForestType(tmpW);

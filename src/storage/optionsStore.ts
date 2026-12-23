@@ -16,13 +16,12 @@ export interface PictureOptions {
   fog: number;         // 0.3 .. 2.0
   clouds: number;      // 0.0 .. 1.0
   timeHour: number;    // 0.0 .. 24.0
-  morningMist: boolean;
 }
 
 export interface ForestOptions {
   quality: OptionsPresetState;
   fullTreeDistM: number;      // 60 .. 250
-  billboardDistM: number;     // 200 .. 900
+  billboardDistM: number;     // 500 .. 900
   farForestDistM: number;     // 800 .. 8000
   undergrowthDensity: number; // 0.0 .. 1.5
 }
@@ -67,7 +66,7 @@ export const MAX_VIEW_DISTANCE_M = 8000;
 export const FOREST_PRESETS: Record<OptionsPreset, Omit<ForestOptions, 'quality'>> = {
   low: {
     fullTreeDistM: 100,
-    billboardDistM: 320,
+    billboardDistM: 500,
     farForestDistM: 3600,
     undergrowthDensity: 0.45,
   },
@@ -129,7 +128,6 @@ export function createDefaultOptions(): GameOptions {
       fog: 1.0,
       clouds: 0.4,
       timeHour: 10.5,
-      morningMist: true,
     },
     forest: {
       quality: 'medium',
@@ -258,12 +256,11 @@ function parseStoredOptions(raw: string, def: GameOptions, migrateV2Defaults: bo
       fog: clampNum(pic?.fog, 0.3, 2.0, def.picture.fog),
       clouds: clampNum(pic?.clouds, 0.0, 1.0, def.picture.clouds),
       timeHour: clampNum(pic?.timeHour, 0.0, 24.0, def.picture.timeHour),
-      morningMist: typeof pic?.morningMist === 'boolean' ? pic.morningMist : def.picture.morningMist,
     },
     forest: {
       quality: isPresetState(fo?.quality) ? fo.quality : def.forest.quality,
       fullTreeDistM: clampNum(fo?.fullTreeDistM, 60, 250, def.forest.fullTreeDistM),
-      billboardDistM: clampNum(fo?.billboardDistM, 200, 900, def.forest.billboardDistM),
+      billboardDistM: clampNum(fo?.billboardDistM, 500, 900, def.forest.billboardDistM),
       farForestDistM: clampNum(farForest, 800, MAX_VIEW_DISTANCE_M, def.forest.farForestDistM),
       undergrowthDensity: clampNum(fo?.undergrowthDensity, 0.0, 1.5, def.forest.undergrowthDensity),
     },

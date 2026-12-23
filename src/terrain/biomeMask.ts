@@ -96,12 +96,12 @@ function classifyLandPixel(r: number, g: number, b: number, slopeDeg: number): B
   // Do NOT extract water from imagery — water comes strictly from heightmap hydrology
   if (b > g + 8 && b > r + 16 && lum < 138) return BIOME_UNKNOWN;
 
-  // Steep slopes -> rock
-  if (slopeDeg > 30) return BIOME_ROCK;
+  // Steep slopes / cliffs -> rock (moderate mountain flanks stay grass/forest)
+  if (slopeDeg > 36) return BIOME_ROCK;
 
-  // Neutral gray rock only on sloped/rugged ground (flat gray is likely road/roof)
+  // Neutral gray rock only on genuinely steep rugged ground (gentle/hazy slopes fill from vegetation neighbors)
   if (sat < 0.14 && lum >= 65 && lum <= 180) {
-    return slopeDeg > 16 ? BIOME_ROCK : BIOME_UNKNOWN;
+    return slopeDeg > 29 ? BIOME_ROCK : BIOME_UNKNOWN;
   }
 
   // Green vegetation (sunlit meadow/forest)
@@ -204,8 +204,7 @@ function fillUnknownBiomeAndTint(
     }
   }
 
-  // Fallback for any huge cloud-covered/missing area using slope + altitude
-  const span = Math.max(1, maxElev - minElev);
+  // Fallback for any huge cloud-covered/missing area using slope
   for (let z = 0; z < size; z++) {
     const row = z * size;
     const zn = Math.max(0, z - 1);
@@ -218,13 +217,12 @@ function fillUnknownBiomeAndTint(
       const dhdx = (heights[row + xe] - heights[row + xw]) / Math.max(1, (xe - xw) * spacingM);
       const dhdz = (heights[zs * size + x] - heights[zn * size + x]) / Math.max(1, (zs - zn) * spacingM);
       const slopeDeg = (Math.atan(Math.hypot(dhdx, dhdz)) * 180) / Math.PI;
-      const altNorm = (heights[idx] - minElev) / span;
-      if (slopeDeg > 26 || (altNorm > 0.92 && slopeDeg > 16)) {
+      if (slopeDeg > 34) {
         biome[idx] = BIOME_ROCK;
-        tintRgb[idx * 3] = 128; tintRgb[idx * 3 + 1] = 124; tintRgb[idx * 3 + 2] = 118;
+        tintRgb[idx * 3] = 124; tintRgb[idx * 3 + 1] = 118; tintRgb[idx * 3 + 2] = 110;
       } else {
         biome[idx] = BIOME_GRASS;
-        tintRgb[idx * 3] = 104; tintRgb[idx * 3 + 1] = 126; tintRgb[idx * 3 + 2] = 72;
+        tintRgb[idx * 3] = 102; tintRgb[idx * 3 + 1] = 118; tintRgb[idx * 3 + 2] = 68;
       }
     }
   }

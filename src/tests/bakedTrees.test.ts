@@ -194,37 +194,47 @@ describe('bakedTrees deterministic system', () => {
     const seenIds = new Set<number>();
     const glade = f.sunnyGlades[0];
 
+    let duplicateIds = 0;
+    let waterViolations = 0;
+    let bankViolations = 0;
+    let cliffViolations = 0;
+    let meadowViolations = 0;
+    let gladeViolations = 0;
+
     for (const cell of baked.cells) {
       for (let i = 0; i < cell.count; i++) {
         const t = decodeBakedTree(cell, i, baked.cellSizeM, baked.seed, heightAt);
-        expect(seenIds.has(t.id)).toBe(false);
+        if (seenIds.has(t.id)) duplicateIds++;
         seenIds.add(t.id);
         sawUniqueIdCount++;
 
         // Never inside water channel (wx in [-250..-190])
-        expect(Math.abs(t.wx - -220)).toBeGreaterThan(30);
+        if (Math.abs(t.wx - -220) <= 30) waterViolations++;
 
         // Never on wet sandy/muddy bank inside 4 m clearance of channel edge
         const igx = Math.round(((t.wx + f.halfM) / f.sizeM) * (f.gridSize - 1));
         const igz = Math.round(((t.wz + f.halfM) / f.sizeM) * (f.gridSize - 1));
         const hIdx = igz * f.gridSize + igx;
-        expect(Number.isNaN(f.activeWaterSurface[hIdx])).toBe(true);
-        expect(f.bankWeight[hIdx]).toBeLessThanOrEqual(95);
+        if (!Number.isNaN(f.activeWaterSurface[hIdx])) waterViolations++;
+        if (f.bankWeight[hIdx] > 95) bankViolations++;
 
         // Never on steep cliff face
-        const inCliffFace = t.wx >= -115 && t.wx <= 115 && t.wz >= -454 && t.wz <= -396;
-        expect(inCliffFace).toBe(false);
+        if (t.wx >= -115 && t.wx <= 115 && t.wz >= -454 && t.wz <= -396) cliffViolations++;
 
         // Never inside open meadow
-        const inOpenMeadow = t.wx >= 280 && t.wx <= 520 && t.wz >= 280 && t.wz <= 520;
-        expect(inOpenMeadow).toBe(false);
+        if (t.wx >= 280 && t.wx <= 520 && t.wz >= 280 && t.wz <= 520) meadowViolations++;
 
         // Never inside Sunny Glade clearing core
-        const nd = computeGladeNormDist(t.wx, t.wz, glade);
-        expect(nd).toBeGreaterThanOrEqual(0.88);
+        if (computeGladeNormDist(t.wx, t.wz, glade) < 0.88) gladeViolations++;
       }
     }
 
+    expect(duplicateIds).toBe(0);
+    expect(waterViolations).toBe(0);
+    expect(bankViolations).toBe(0);
+    expect(cliffViolations).toBe(0);
+    expect(meadowViolations).toBe(0);
+    expect(gladeViolations).toBe(0);
     expect(sawUniqueIdCount).toBe(baked.totalTrees);
 
     // Confirm empty 16 m blocks inside the open meadow produce ZERO impostors
@@ -456,7 +466,7 @@ describe('bakedTrees deterministic system', () => {
       maxElev: mapData.maxElev,
     };
 
-    expect(MAP_DATA_VERSION).toBe(9);
+    expect(MAP_DATA_VERSION).toBe(10);
     const json = JSON.stringify(serializeMapPayload(meta, mapData));
     const parsed = deserializeMapPayload(json);
 

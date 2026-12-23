@@ -30,7 +30,7 @@ export function createBiomeTerrainMaterial(
   });
 
   mat.customProgramCacheKey = () =>
-    `psx-biome-terrain-v8-${ecoTex ? 'eco' : 'noeco'}-${litterTex ? 'lit' : 'nolit'}`;
+    `psx-biome-terrain-v9-${ecoTex ? 'eco' : 'noeco'}-${litterTex ? 'lit' : 'nolit'}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uBiomeBankMap = { value: biomeBankTex };
     shader.uniforms.uBiomeTexSize = { value: biomeTexSize };
@@ -39,7 +39,6 @@ export function createBiomeTerrainMaterial(
     shader.uniforms.uEcoMap = { value: ecoTex ?? tintTex };
     shader.uniforms.uHasLitterMap = { value: litterTex ? 1.0 : 0.0 };
     shader.uniforms.uLitterMap = { value: litterTex ?? tintTex };
-    shader.uniforms.uFogColor = shared.uFogColor;
     shader.uniforms.uWorldSizeM = { value: worldSizeM };
     shader.uniforms.uMinElev = { value: minElev };
     shader.uniforms.uMaxElev = { value: maxElev };
@@ -102,7 +101,6 @@ export function createBiomeTerrainMaterial(
         uniform sampler2D uEcoMap;
         uniform float uHasLitterMap;
         uniform sampler2D uLitterMap;
-        uniform vec3 uFogColor;
         uniform float uWorldSizeM;
         uniform float uMinElev;
         uniform float uMaxElev;
@@ -159,17 +157,20 @@ export function createBiomeTerrainMaterial(
           if (b == 3) {
             vec3 rockC = texture2D(uRockTex, tileUv * 0.85).rgb;
             float slope = 1.0 - clamp(wNorm.y, 0.0, 1.0);
-            float gentleSub = smoothstep(0.24, 0.05, slope) * smoothstep(uTreeLineM * 1.04, uTreeLineM * 0.62, elevM);
-            if (gentleSub > 0.01) {
+            // Soften legacy rock pixels on gentle slopes (both sub-treeline and grassy alpine summits)
+            float gentleSlope = smoothstep(0.24, 0.05, slope);
+            if (gentleSlope > 0.01) {
               float n1 = sin(vBiomeWorldPos.x * 0.028 + cos(vBiomeWorldPos.z * 0.023)) * cos(vBiomeWorldPos.z * 0.031) * 0.5 + 0.5;
               float n2 = sin(vBiomeWorldPos.x * 0.095 - vBiomeWorldPos.z * 0.082) * 0.5 + 0.5;
-              float pocket = smoothstep(0.32, 0.72, n1 * 0.72 + n2 * 0.28);
+              float pocket = smoothstep(0.28, 0.70, n1 * 0.72 + n2 * 0.28);
               vec3 soilMoss = mix(
-                texture2D(uForestTex, tileUv * 1.05).rgb * 0.92,
-                texture2D(uGrassTex, tileUv).rgb * 0.96,
+                texture2D(uForestTex, tileUv * 1.05).rgb * 0.90,
+                texture2D(uGrassTex, tileUv).rgb * 0.94,
                 n2
               );
-              rockC = mix(rockC, soilMoss, pocket * gentleSub * 0.68);
+              float alpineDry = smoothstep(uTreeLineM * 0.90, uTreeLineM * 1.08, elevM);
+              soilMoss = mix(soilMoss, vec3(0.42, 0.40, 0.23) * (0.85 + n2 * 0.30), alpineDry * n1 * 0.55);
+              rockC = mix(rockC, soilMoss, pocket * gentleSlope * 0.72);
             }
             return rockC;
           }
@@ -279,27 +280,100 @@ export function createBiomeTerrainMaterial(
         // Side-projected cracked cliff rock on steep slopes (suppressed on gentle natural riverbanks)
         float slope = 1.0 - clamp(vBiomeWorldNormal.y, 0.0, 1.0);
         float bankFactor = clamp(bW, 0.0, 1.0);
-        float cliffStart = mix(0.18, 0.44, bankFactor);
-        float cliffEnd = mix(0.38, 0.64, bankFactor);
+        float cliffStart = mix(0.20, 0.44, bankFactor);
+        float cliffEnd = mix(0.40, 0.64, bankFactor);
         float cliffMask = smoothstep(cliffStart, cliffEnd, slope);
         if (cliffMask > 0.01) {
           vec3 nAbs = abs(vBiomeWorldNormal);
           vec2 cliffUv = (nAbs.x > nAbs.z) ? vBiomeWorldPos.zy * 0.036 : vBiomeWorldPos.xy * 0.036;
           vec3 cliffCol = texture2D(uCliffTex, cliffUv).rgb;
+          // Multi-tone rock variation (cool slate vs warm grey-brown) + grassy ledge pockets on moderate slopes
+          float cVar = sin(vBiomeWorldPos.x * 0.021 + vBiomeWorldPos.z * 0.019 + vBiomeWorldPos.y * 0.035) * 0.5 + 0.5;
+          float cCrack = sin(vBiomeWorldPos.x * 0.093 - vBiomeWorldPos.z * 0.081 + vBiomeWorldPos.y * 0.048) * 0.5 + 0.5;
+          cliffCol *= mix(vec3(0.86, 0.88, 0.92), vec3(1.06, 0.98, 0.86), cVar);
+          cliffCol *= mix(0.76, 1.08, cCrack);
+          float ledgeGrass = smoothstep(0.42, 0.21, slope) * smoothstep(0.50, 0.82, cVar * 0.6 + cCrack * 0.4) * smoothstep(0.25, 0.85, max(0.0, vBiomeWorldNormal.y));
+          if (ledgeGrass > 0.01) {
+            vec3 lgCol = mix(vec3(0.32, 0.37, 0.20), vec3(0.42, 0.38, 0.22), cCrack) * (0.85 + grimeFine.g * 0.30);
+            cliffCol = mix(cliffCol, lgCol, ledgeGrass * 0.55);
+          }
           col = mix(col, cliffCol, cliffMask);
         }
 
-        // High-altitude alpine rock & snow dusting (gated against uTreeLineM so sub-treeline ridges stay vegetated)
-        float altSpan = max(120.0, uMaxElev - uMinElev);
-        float highNorm = (elevM - uMinElev) / altSpan;
-        float treeGate = smoothstep(uTreeLineM * 0.86, uTreeLineM * 1.08, elevM);
-        float alpineRock = smoothstep(0.76, 0.94, highNorm) * treeGate * (1.0 - cliffMask * 0.5);
-        if (alpineRock > 0.01) {
-          col = mix(col, texture2D(uRockTex, tileUv * 0.7).rgb * 1.05, alpineRock * 0.55);
-        }
-        float snowMask = smoothstep(uTreeLineM + 80.0, uTreeLineM + 420.0, elevM) * smoothstep(0.38, 0.12, slope);
-        if (snowMask > 0.01) {
-          col = mix(col, sampleExtraGround(vec2(0.5, 0.0), tileUv * 0.9), snowMask * 0.85);
+        // Carpathian alpine & subalpine zones (wavy treeline; NO snow; strictly dormant below ~0.78 * localTl)
+        float snowMask = 0.0;
+        float tlBase = max(120.0, uTreeLineM);
+        float tlAmp = min(115.0, max(24.0, tlBase * 0.085));
+        float tlWarpX = vBiomeWorldPos.x + sin(vBiomeWorldPos.z * 0.0012 + 0.7) * 120.0;
+        float tlWarpZ = vBiomeWorldPos.z + cos(vBiomeWorldPos.x * 0.0013 - 0.5) * 120.0;
+        float tlWave = (sin(tlWarpX * 0.0029 + cos(tlWarpZ * 0.0024)) * cos(tlWarpZ * 0.0031 - sin(tlWarpX * 0.0021)) * 0.5 + 0.5) * 2.0 - 1.0;
+        float localTl = max(80.0, tlBase + tlWave * tlAmp);
+        float localAltR = elevM / localTl;
+
+        if (localAltR > 0.78 && bankFactor < 0.75) {
+          float subW = smoothstep(0.84, 0.94, localAltR) * (1.0 - smoothstep(1.02, 1.12, localAltR));
+          float alpW = smoothstep(0.95, 1.08, localAltR);
+          float zoneW = clamp(max(subW, alpW), 0.0, 1.0) * (1.0 - bankFactor);
+
+          if (zoneW > 0.005) {
+            // Scale-invariant convex ridge (+) / concave gully (-) curvature from smooth world normals
+            vec3 dPosX = dFdx(vBiomeWorldPos);
+            vec3 dPosY = dFdy(vBiomeWorldPos);
+            vec3 dNormX = dFdx(vBiomeWorldNormal);
+            vec3 dNormY = dFdy(vBiomeWorldNormal);
+            float posDen = max(dot(dPosX, dPosX) + dot(dPosY, dPosY), 1e-4);
+            float ridgeCurv = clamp(((dot(dPosX, dNormX) + dot(dPosY, dNormY)) / posDen) * 42.0, -1.0, 1.0);
+
+            // Multi-scale organic noise (zero extra texture samplers)
+            float nMacro = sin(vBiomeWorldPos.x * 0.013 + cos(vBiomeWorldPos.z * 0.011)) * cos(vBiomeWorldPos.z * 0.015 - 0.6) * 0.5 + 0.5;
+            float nPatch = sin(vBiomeWorldPos.x * 0.031 - cos(vBiomeWorldPos.z * 0.029)) * cos(vBiomeWorldPos.z * 0.034 + 1.1) * 0.5 + 0.5;
+            float nFine = sin(vBiomeWorldPos.x * 0.11 + vBiomeWorldPos.z * 0.095) * cos(vBiomeWorldPos.z * 0.13 - vBiomeWorldPos.x * 0.07) * 0.5 + 0.5;
+            float nStreak = sin((vBiomeWorldPos.x * 0.048 + vBiomeWorldPos.z * 0.044) + elevM * 0.14) * 0.5 + 0.5;
+            float detailVar = 0.84 + grimeFine.r * 0.30;
+
+            // Muted PS1 Carpathian meadow grass: green, olive, dry golden-brown tufts, and moss pockets
+            float dryMix = smoothstep(0.36, 0.78, nMacro * 0.62 + nPatch * 0.38);
+            vec3 grassBase = texture2D(uGrassTex, tileUv * 1.15).rgb;
+            vec3 oliveMeadow = mix(grassBase * vec3(0.84, 0.92, 0.66), vec3(0.33, 0.38, 0.21), 0.45);
+            vec3 dryGolden = vec3(0.45, 0.40, 0.22) * detailVar;
+            vec3 alpCol = mix(oliveMeadow, dryGolden, dryMix);
+            float mossPocket = smoothstep(0.58, 0.88, (1.0 - nMacro) * 0.55 + nFine * 0.45);
+            alpCol = mix(alpCol, vec3(0.24, 0.31, 0.17) * detailVar, mossPocket * 0.42);
+
+            // Darker subalpine dwarf mountain pine, juniper, heather & blueberry shrub patches
+            float shrubRaw = nMacro * 0.58 + nPatch * 0.42;
+            float shrubMask = smoothstep(0.38, 0.72, shrubRaw) * clamp(subW + alpW * 0.20, 0.0, 1.0);
+            float heatherT = smoothstep(0.52, 0.86, nPatch * 0.6 + nFine * 0.4);
+            vec3 shrubCol = mix(vec3(0.16, 0.23, 0.15), vec3(0.27, 0.21, 0.21), heatherT) * (0.86 + grime.g * 0.28);
+            alpCol = mix(alpCol, shrubCol, shrubMask * 0.76);
+
+            // Rock only on steep slopes, convex ridge crests, and concave scree gullies — gentle summits stay grassy
+            float slopeSteep = smoothstep(0.13, 0.28, slope); // ~30° -> ~44°
+            float crestRock = smoothstep(0.24, 0.72, ridgeCurv) * smoothstep(0.025, 0.095, slope) * smoothstep(0.28, 0.72, nStreak);
+            float gullyRock = smoothstep(0.22, 0.68, -ridgeCurv) * smoothstep(0.035, 0.12, slope) * smoothstep(0.24, 0.68, nStreak);
+            float screeRock = clamp(max(slopeSteep, max(crestRock * 0.88, gullyRock * 0.82)), 0.0, 1.0);
+            // Break rock with grassy ledges on moderate slopes
+            float ledgeBreak = smoothstep(0.21, 0.06, slope) * smoothstep(0.40, 0.76, nPatch * 0.65 + nFine * 0.35) * 0.42;
+            float rockExp = clamp(screeRock * (1.0 - ledgeBreak), 0.0, 1.0);
+            if (rockExp > 0.01) {
+              vec3 rkTex = texture2D(uRockTex, tileUv * 0.78).rgb;
+              float warmRk = smoothstep(0.32, 0.76, nStreak);
+              vec3 rkTint = mix(vec3(0.84, 0.86, 0.90), vec3(1.06, 0.97, 0.84), warmRk);
+              float crackShade = 0.80 + nFine * 0.34;
+              alpCol = mix(alpCol, rkTex * rkTint * crackShade, rockExp);
+            }
+
+            // Faint muted lichen-stone speckle on dry alpine flats for near & mid detail
+            float stoneHint = smoothstep(0.80, 0.94, nFine * 0.65 + nPatch * 0.35) * alpW * (1.0 - rockExp);
+            alpCol = mix(alpCol, vec3(0.46, 0.47, 0.41) * detailVar, stoneHint * 0.28);
+
+            // Subtle ridge highlight & gully shadow so mountain silhouette reads crisply at distance
+            float reliefShade = clamp(1.0 + ridgeCurv * 0.14, 0.82, 1.16);
+            alpCol *= reliefShade;
+
+            // Keep steep cliff texture dominant where sheer cliff already took over
+            col = mix(col, alpCol, zoneW * (1.0 - cliffMask * 0.78));
+          }
         }
 
         // Moving ground cloud shadow multiply
@@ -403,17 +477,6 @@ export function createBiomeTerrainMaterial(
         }
 
         diffuseColor.rgb *= max(col, vec3(0.03));`,
-      )
-      .replace(
-        '#include <fog_fragment>',
-        `#include <fog_fragment>
-        // Soft map-border horizon haze so world boundaries stay seamlessly hidden at longer fog distances
-        vec2 bUv = (vBiomeWorldPos.xz + uWorldSizeM * 0.5) / uWorldSizeM;
-        float edgeDist = max(abs(bUv.x - 0.5), abs(bUv.y - 0.5)) * 2.0;
-        float borderHaze = smoothstep(0.78, 0.995, edgeDist);
-        if (borderHaze > 0.001) {
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColor, borderHaze);
-        }`,
       );
   };
 

@@ -18,6 +18,7 @@ import {
   indexBakedTreeCells,
   isBroadleafLikeSpecies,
   isConiferLikeSpecies,
+  MIN_TREE_IMPOSTOR_DIST_M,
   resolveTreeTierWithHysteresis,
   speciesCrownBaseFrac,
   TREE_CELL_M,
@@ -245,7 +246,7 @@ function makeBakedTierMaterial(
     alphaTest: isTrunk ? 0.0 : 0.45,
     side: isTrunk ? THREE.FrontSide : THREE.DoubleSide,
   });
-  mat.customProgramCacheKey = () => `psx-baked-tree-v2-${tier}-${swayAmp.toFixed(2)}`;
+  mat.customProgramCacheKey = () => `psx-baked-tree-v3-${tier}-${swayAmp.toFixed(2)}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = u.uWindTime;
     shader.uniforms.uWindDir = u.uWindDir;
@@ -301,6 +302,7 @@ function makeBakedTierMaterial(
           '#include <common>',
           `#include <common>
           uniform vec3 uCameraPos;
+          ${isImpostor ? 'uniform float uBillboardEnd; uniform float uFadeHalf; uniform float uViewEnd;' : ''}
           attribute vec4 aTreeInfo;
           varying vec4 vTreeInfo;
           varying vec2 vQuadUv;
@@ -349,7 +351,15 @@ function makeBakedTierMaterial(
           '#include <project_vertex>',
           `#ifdef USE_INSTANCING
             vec4 mvPosition = viewMatrix * vec4(vBakedWorldPos, 1.0);
-            gl_Position = projectionMatrix * mvPosition;
+            ${
+              isImpostor
+                ? `if (toCamLen < uBillboardEnd - uFadeHalf || toCamLen > uViewEnd + instW) {
+                     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                   } else {
+                     gl_Position = projectionMatrix * mvPosition;
+                   }`
+                : 'gl_Position = projectionMatrix * mvPosition;'
+            }
           #else
             #include <project_vertex>
           #endif`,
@@ -409,6 +419,7 @@ function makeBakedTierMaterial(
       tier === 'full' || tier === 'trunk'
         ? `
           float camD = length(vBakedWorldPos.xz - uCameraPos.xz);
+          if (camD >= uNearEnd + uFadeHalf) discard;
           float b = bayer4ThresholdBaked(gl_FragCoord.xy);
           float tNear = smoothstep(uNearEnd - uFadeHalf, uNearEnd + uFadeHalf, camD);
           if (b < tNear) discard;
@@ -416,6 +427,7 @@ function makeBakedTierMaterial(
         : tier === 'billboard'
           ? `
           float camD = length(vBakedWorldPos.xz - uCameraPos.xz);
+          if (camD < uNearEnd - uFadeHalf || camD >= uBillboardEnd + uFadeHalf) discard;
           float b = bayer4ThresholdBaked(gl_FragCoord.xy);
           float tNear = smoothstep(uNearEnd - uFadeHalf, uNearEnd + uFadeHalf, camD);
           float tFar = smoothstep(uBillboardEnd - uFadeHalf, uBillboardEnd + uFadeHalf, camD);
@@ -423,6 +435,7 @@ function makeBakedTierMaterial(
         `
           : `
           float camD = length(vBakedWorldPos.xz - uCameraPos.xz);
+          if (camD < uBillboardEnd - uFadeHalf || camD >= uViewEnd) discard;
           float b = bayer4ThresholdBaked(gl_FragCoord.xy);
           float tFar = smoothstep(uBillboardEnd - uFadeHalf, uBillboardEnd + uFadeHalf, camD);
           float tView = smoothstep(uViewEnd - 120.0, uViewEnd, camD);
@@ -666,6 +679,8 @@ export class BakedTreeRenderer {
   private t3Impostors: MatrixBucket;
 
   private castShadows = false;
+  private lastPlayerX = Infinity;
+  private lastPlayerZ = Infinity;
   private lastScanX = Infinity;
   private lastScanZ = Infinity;
   private lastPackX = Infinity;
@@ -894,16 +909,27 @@ export class BakedTreeRenderer {
   private customBillboardEndM: number | null = null;
   private customFarEndM: number | null = null;
 
+  private syncTierUniforms(): void {
+    this.uniforms.uNearEnd.value = this.getEffectiveNearEnd();
+    this.uniforms.uBillboardEnd.value = this.getEffectiveBillboardEnd();
+    this.uniforms.uViewEnd.value = this.getEffectiveViewEnd();
+  }
+
   setViewDistance(viewDistM: number): void {
     this.viewDistanceM = Math.max(600, viewDistM);
-    this.packDirty = true;
+    this.syncTierUniforms();
     this.lastScanX = Infinity;
+    this.lastPackX = Infinity;
+    this.packDirty = true;
+    if (this.bakedData && Number.isFinite(this.lastPlayerX)) {
+      this.warmAround(this.lastPlayerX, this.lastPlayerZ);
+    }
   }
 
   /** Sets explicit tier cutoff distances without moving, scaling, or dropping individual baked trees. */
   setTierDistances(fullTreeDistM: number, billboardDistM: number, farForestDistM: number): void {
     const near = clamp(fullTreeDistM, 60, 260);
-    const bb = Math.max(near + 60, clamp(billboardDistM, 160, 1000));
+    const bb = Math.max(MIN_TREE_IMPOSTOR_DIST_M, near + 60, clamp(billboardDistM, MIN_TREE_IMPOSTOR_DIST_M, 1000));
     const far = Math.max(bb + 150, clamp(farForestDistM, 600, 8500));
     if (
       this.customNearEndM === near &&
@@ -915,16 +941,26 @@ export class BakedTreeRenderer {
     this.customNearEndM = near;
     this.customBillboardEndM = bb;
     this.customFarEndM = far;
+    this.syncTierUniforms();
     this.lastScanX = Infinity;
+    this.lastPackX = Infinity;
     this.packDirty = true;
+    if (this.bakedData && Number.isFinite(this.lastPlayerX)) {
+      this.warmAround(this.lastPlayerX, this.lastPlayerZ);
+    }
   }
 
   setQualityRadiusScale(radiusScale: number): void {
     const s = clamp(radiusScale, 0.5, 1.0);
     if (Math.abs(s - this.qualityRadiusScale) < 0.02) return;
     this.qualityRadiusScale = s;
+    this.syncTierUniforms();
     this.lastScanX = Infinity;
+    this.lastPackX = Infinity;
     this.packDirty = true;
+    if (this.bakedData && Number.isFinite(this.lastPlayerX)) {
+      this.warmAround(this.lastPlayerX, this.lastPlayerZ);
+    }
   }
 
   setCastShadows(cast: boolean): void {
@@ -996,9 +1032,13 @@ export class BakedTreeRenderer {
 
   private getEffectiveBillboardEnd(): number {
     if (this.customBillboardEndM !== null) {
-      return Math.max(this.getEffectiveNearEnd() + 60, this.customBillboardEndM);
+      return Math.max(MIN_TREE_IMPOSTOR_DIST_M, this.getEffectiveNearEnd() + 60, this.customBillboardEndM);
     }
-    return Math.max(this.getEffectiveNearEnd() + 120, TREE_TIER_BILLBOARD_END_M * this.qualityRadiusScale);
+    return Math.max(
+      MIN_TREE_IMPOSTOR_DIST_M,
+      this.getEffectiveNearEnd() + 120,
+      TREE_TIER_BILLBOARD_END_M * this.qualityRadiusScale,
+    );
   }
 
   private getEffectiveViewEnd(): number {
@@ -1229,6 +1269,24 @@ export class BakedTreeRenderer {
       }
     }
 
+    // Recompute distSq for already-queued cells relative to the current player position
+    // so cells near a teleport destination are never stuck behind stale queue priorities.
+    const evictSq = evictR * evictR;
+    let writeIdx = 0;
+    for (let i = 0; i < this.buildQueue.length; i++) {
+      const item = this.buildQueue[i];
+      const cx = (item.cell.cx + 0.5) * cellSizeM;
+      const cz = (item.cell.cz + 0.5) * cellSizeM;
+      const dSq = (cx - px) * (cx - px) + (cz - pz) * (cz - pz);
+      if (dSq > evictSq) {
+        this.buildQueuedKeys.delete(item.key);
+        continue;
+      }
+      item.distSq = dSq;
+      this.buildQueue[writeIdx++] = item;
+    }
+    this.buildQueue.length = writeIdx;
+
     const gx0 = Math.floor((px - prefetchR) / cellSizeM);
     const gx1 = Math.floor((px + prefetchR) / cellSizeM);
     const gz0 = Math.floor((pz - prefetchR) / cellSizeM);
@@ -1269,11 +1327,15 @@ export class BakedTreeRenderer {
     }
   }
 
-  /** Pre-builds nearby cells synchronously right after spawn/teleport so zero trees wait to appear. */
-  warmAround(px: number, pz: number, radiusM = 650): void {
+  /** Pre-builds nearby cells synchronously right after spawn/teleport/options change so zero near cells lag behind. */
+  warmAround(px: number, pz: number, radiusM?: number): void {
     if (!this.bakedData) return;
+    this.syncTierUniforms();
+    this.lastPlayerX = px;
+    this.lastPlayerZ = pz;
+    const effectiveRadius = Math.max(radiusM ?? 0, this.getEffectiveBillboardEnd() + TREE_CELL_M * 1.5);
     this.scanPrefetchCells(px, pz);
-    const maxSq = radiusM * radiusM;
+    const maxSq = effectiveRadius * effectiveRadius;
     const deferred: typeof this.buildQueue = [];
     while (this.buildQueue.length > 0) {
       const next = this.buildQueue.shift()!;
@@ -1287,6 +1349,9 @@ export class BakedTreeRenderer {
       }
     }
     this.buildQueue = deferred;
+    this.lastScanX = px;
+    this.lastScanZ = pz;
+    this.lastPackX = Infinity;
     this.packDirty = true;
   }
 
@@ -1399,9 +1464,7 @@ export class BakedTreeRenderer {
     this.uniforms.uWindDir.value.set(weather.windDirX, weather.windDirZ);
     this.uniforms.uWindStrength.value = weather.windSpeed;
     this.uniforms.uCameraPos.value.copy(camera.position);
-    this.uniforms.uNearEnd.value = this.getEffectiveNearEnd();
-    this.uniforms.uBillboardEnd.value = this.getEffectiveBillboardEnd();
-    this.uniforms.uViewEnd.value = this.getEffectiveViewEnd();
+    this.syncTierUniforms();
 
     if (!enabled || !this.bakedData) {
       this.group.visible = false;
@@ -1412,6 +1475,8 @@ export class BakedTreeRenderer {
 
     const px = playerPos.x;
     const pz = playerPos.z;
+    this.lastPlayerX = px;
+    this.lastPlayerZ = pz;
     if (!Number.isFinite(this.lastScanX) || Math.hypot(px - this.lastScanX, pz - this.lastScanZ) > 32) {
       this.scanPrefetchCells(px, pz);
       this.lastScanX = px;
@@ -1496,6 +1561,8 @@ export class BakedTreeRenderer {
     this.removedIds.clear();
     this.buildQueue.length = 0;
     this.buildQueuedKeys.clear();
+    this.lastPlayerX = Infinity;
+    this.lastPlayerZ = Infinity;
     this.lastScanX = Infinity;
     this.lastPackX = Infinity;
     this.packDirty = true;

@@ -6,6 +6,11 @@
 import { clamp } from '../core/math';
 import { fbm2D } from '../core/noise';
 import {
+  computeAlpineZoneWeights,
+  computeLocalTreeLineM,
+  sampleKrummholzPatchNoise,
+} from '../world/alpineZones';
+import {
   computeBiomeScaleFactor,
   computeBiomeSeed,
   computeMapEcology,
@@ -174,8 +179,22 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
         typeWeights[dstWOff + k] = eco.typeWeights[srcWOff + k];
       }
 
-      // Hard safety guards: never spawn inside real water, steep cliffs, or above timberline
-      if (Number.isFinite(wSurf) || elev >= treeLineM || slopeDeg >= 32) {
+      // Wavy local treeline & alpine zones (low mountains below treeline stay completely untouched)
+      const tlBase = Math.max(120, treeLineM);
+      const tlAmp = Math.min(115, Math.max(24, tlBase * 0.085));
+      const mayBeAlpine = elev >= (tlBase - tlAmp) * 0.74;
+      const localTl = mayBeAlpine ? computeLocalTreeLineM(wx, wz, treeLineM, seed) : tlBase;
+      const kz = mayBeAlpine
+        ? computeAlpineZoneWeights(elev, localTl, sampleKrummholzPatchNoise(wx, wz, seed))
+        : computeAlpineZoneWeights(elev, localTl, 0.5);
+
+      // Hard safety guards: never spawn inside real water or steep cliffs;
+      // above the wavy treeline only subalpine dwarf mountain pine patches are allowed.
+      if (Number.isFinite(wSurf) || slopeDeg >= 33) {
+        continue;
+      }
+      if (!kz.allowTallTrees && kz.dwarfPinePatch < 0.16) {
+        shrubDensity[idx] = Math.round(clamp(Math.max(0.45, ecoShrub), 0.40, 0.88) * 255);
         continue;
       }
 
@@ -221,25 +240,42 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
       const standNoise = fbm2D(wx * (0.0024 / Math.max(0.35, scale)), wz * (0.0024 / Math.max(0.35, scale)), 3, seed + 5119);
       const slopeEase = slopeDeg > 24 ? clamp((32 - slopeDeg) / 8, 0, 1) : 1;
 
-      if (b === BIOME_FOREST || ecoEdge >= 0.01) {
+      if (!kz.allowTallTrees && kz.dwarfPinePatch >= 0.16) {
+        // Patchy subalpine krummholz dwarf mountain pine hugging & slightly crossing wavy treeline
+        const d = clamp(kz.dwarfPinePatch * 0.56 * slopeEase, 0.08, 0.58);
+        density[idx] = Math.round(d * 255);
+        forestType[idx] = FOREST_TYPE_ALPINE;
+        species[idx] = SPECIES_DWARF_PINE;
+        heightScale[idx] = Math.round(clamp(0.24 + kz.dwarfPinePatch * 0.34, 0.22, 0.58) * 255);
+        heightFactor[idx] = Math.round(clamp(0.32 + kz.dwarfPinePatch * 0.35, 0.28, 0.65) * 255);
+        shrubDensity[idx] = Math.round(clamp(0.58 + kz.subalpine * 0.32, 0.48, 0.92) * 255);
+        sum += d;
+      } else if (b === BIOME_FOREST || ecoEdge >= 0.01) {
         const coreVar = b === BIOME_FOREST ? clamp(0.72 + standNoise * 0.26 + (detail - 0.5) * 0.14, 0.52, 0.98) : 1.0;
-        const d = clamp(ecoEdge * coreVar * slopeEase, 0, 0.98);
+        const zoneDensityMult = fType === FOREST_TYPE_ALPINE ? 1.0 : kz.tallTreeDensityScale;
+        const d = clamp(ecoEdge * coreVar * slopeEase * zoneDensityMult, 0, 0.98);
         density[idx] = Math.round(d * 255);
         forestType[idx] = fType;
         species[idx] =
           fType === FOREST_TYPE_NONE
-            ? (elev / Math.max(100, treeLineM) > 0.72 ? SPECIES_DWARF_PINE : detail > 0.5 ? SPECIES_BIRCH : SPECIES_BROADLEAF)
-            : speciesForForestType(fType, detail);
+            ? (kz.altRatio > 0.78 ? SPECIES_DWARF_PINE : detail > 0.5 ? SPECIES_BIRCH : SPECIES_BROADLEAF)
+            : kz.upperForest > 0.35 && fType !== FOREST_TYPE_ALPINE
+              ? (detail > 0.78 ? SPECIES_DWARF_PINE : SPECIES_CONIFER)
+              : speciesForForestType(fType, detail);
 
-        // Mature height variation in cores; sapling-height scaling flows strictly from ecoHeight!
+        // Mature height variation in cores; upper-forest spruces gradually shrink toward treeline
         const baseVar = b === BIOME_FOREST ? 0.56 + standNoise * 0.42 : 0.48 + standNoise * 0.38;
-        heightScale[idx] = Math.round(clamp(baseVar, 0.30, 1.0) * 255);
-        heightFactor[idx] = Math.round(clamp(ecoHeight, 0.16, 1.0) * 255);
-        shrubDensity[idx] = Math.round(clamp(ecoShrub * slopeEase + (detail - 0.5) * 0.14, 0.12, 0.95) * 255);
+        const spScale =
+          species[idx] === SPECIES_DWARF_PINE
+            ? clamp(0.24 + kz.dwarfPinePatch * 0.34, 0.22, 0.58)
+            : clamp(baseVar, 0.30, 1.0);
+        heightScale[idx] = Math.round(spScale * 255);
+        heightFactor[idx] = Math.round(clamp(ecoHeight * (fType === FOREST_TYPE_ALPINE ? 1.0 : kz.spruceHeightScale), 0.16, 1.0) * 255);
+        shrubDensity[idx] = Math.round(clamp(Math.max(ecoShrub, kz.subalpine * 0.78) * slopeEase + (detail - 0.5) * 0.14, 0.12, 0.95) * 255);
         sum += d;
       } else if (b === BIOME_GRASS || b === BIOME_SOIL) {
         // Open meadow ground: keep grass/shrubs lively even where trees are absent
-        shrubDensity[idx] = Math.round(clamp(Math.max(0.20, ecoShrub) * slopeEase, 0.16, 0.62) * 255);
+        shrubDensity[idx] = Math.round(clamp(Math.max(0.20, ecoShrub, kz.subalpine * 0.72) * slopeEase, 0.16, 0.85) * 255);
         heightFactor[idx] = Math.round(clamp(ecoHeight, 0.18, 0.75) * 255);
       }
     }

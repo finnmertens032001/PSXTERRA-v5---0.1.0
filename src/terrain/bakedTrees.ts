@@ -8,6 +8,11 @@
 import { clamp } from '../core/math';
 import { hash2D } from '../core/noise';
 import {
+  computeAlpineZoneWeights,
+  computeLocalTreeLineM,
+  sampleKrummholzPatchNoise,
+} from '../world/alpineZones';
+import {
   FOREST_TYPE_ALPINE,
   FOREST_TYPE_BOREAL,
   FOREST_TYPE_BROADLEAF,
@@ -46,6 +51,8 @@ export const MAX_BAKED_TREE_HEIGHT_M = 45;
 /** Canonical tier transition distances (metres). */
 export const TREE_TIER_NEAR_END_M = 150;
 export const TREE_TIER_BILLBOARD_END_M = 500;
+export const MIN_TREE_IMPOSTOR_DIST_M = 500; // hard floor: Tier 3 clump impostors never render within 500 m
+export const MAX_DWARF_PINE_HEIGHT_M = 6.2; // low krummholz pine never balloons into tall trees
 export const TREE_FADE_HALF_M = 3.5; // tight cross-fade spans [146.5,153.5] and [496.5,503.5] without see-through ghosting
 export const TREE_HYSTERESIS_M = 8; // prevents flicker when stepping across thresholds
 export const TREE_PREFETCH_MARGIN_M = 128; // load cells 2x64m before visible range
@@ -454,11 +461,28 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
       }
 
       const treeH = clamp(sampleHeightM * (0.72 + varB * 0.56), 1.6, MAX_BAKED_TREE_HEIGHT_M);
-      const estW = treeH * speciesWidthRatio(instSpecies) * (0.86 + varA * 0.28);
 
-      // Final heightfield elevation & treeline check
+      // Final heightfield elevation & wavy alpine treeline check
       const h = sampleHeightfieldWorld(heights, gridSize, sizeM, wx, wz);
-      if (!Number.isFinite(h) || h >= treeLineM) continue;
+      if (!Number.isFinite(h)) continue;
+      const tlBase = Math.max(120, treeLineM);
+      const tlAmp = Math.min(115, Math.max(24, tlBase * 0.085));
+      let finalH =
+        instSpecies === SPECIES_DWARF_PINE
+          ? clamp(treeH, 1.8, MAX_DWARF_PINE_HEIGHT_M)
+          : treeH;
+      if (h >= (tlBase - tlAmp) * 0.74) {
+        const localTl = computeLocalTreeLineM(wx, wz, treeLineM, seed);
+        const kz = computeAlpineZoneWeights(h, localTl, sampleKrummholzPatchNoise(wx, wz, seed));
+        if (!kz.allowTallTrees) {
+          // Strictly NO tall trees on alpine tops & summits — only low dwarf mountain pine patches
+          if (instSpecies !== SPECIES_DWARF_PINE || kz.dwarfPinePatch < 0.14) continue;
+          finalH = clamp(treeH, 1.8, MAX_DWARF_PINE_HEIGHT_M);
+        } else if (kz.upperForest > 0.05 && instSpecies !== SPECIES_DWARF_PINE) {
+          finalH = clamp(treeH * kz.spruceHeightScale, 2.2, MAX_BAKED_TREE_HEIGHT_M);
+        }
+      }
+      const finalEstW = finalH * speciesWidthRatio(instSpecies) * (0.86 + varA * 0.28);
 
       // Water surface & beach/bank exclusion on the final terrain
       const igx = clamp(Math.round(u * (gridSize - 1)), 0, gridSize - 1);
@@ -481,7 +505,7 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
             : Infinity;
 
       const waterClearance =
-        instSpecies === SPECIES_WILLOW ? 4.5 : Math.max(6.5, estW * 0.52 + 3.2);
+        instSpecies === SPECIES_WILLOW ? 4.5 : Math.max(6.5, finalEstW * 0.52 + 3.2);
       if (sdfDist < waterClearance) continue;
 
       // Slope & cliff-lip check on final 4 m heightfield
@@ -499,7 +523,7 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
 
       const lx = clamp(Math.round(((wx - cellX * cellSizeM) / cellSizeM) * 65535), 0, 65535);
       const lz = clamp(Math.round(((wz - cellZ * cellSizeM) / cellSizeM) * 65535), 0, 65535);
-      const szU16 = clamp(Math.round((treeH / MAX_BAKED_TREE_HEIGHT_M) * 65535), 1, 65535);
+      const szU16 = clamp(Math.round((finalH / MAX_BAKED_TREE_HEIGHT_M) * 65535), 1, 65535);
 
       cell.localX.push(lx);
       cell.localZ.push(lz);
@@ -562,7 +586,9 @@ export function decodeBakedTree(
   const wx = cell.cx * cellSizeM + (cell.localX[index] / 65535) * cellSizeM;
   const wz = cell.cz * cellSizeM + (cell.localZ[index] / 65535) * cellSizeM;
   const species = cell.species[index] as ForestSpeciesCode;
-  const heightM = Math.max(0.5, (cell.size[index] / 65535) * MAX_BAKED_TREE_HEIGHT_M);
+  const rawHeightM = Math.max(0.5, (cell.size[index] / 65535) * MAX_BAKED_TREE_HEIGHT_M);
+  const heightM =
+    species === SPECIES_DWARF_PINE ? clamp(rawHeightM, 1.0, MAX_DWARF_PINE_HEIGHT_M) : rawHeightM;
   const varA = hashId01(id, mapSeed ^ 0x9e3779b9);
   const widthM = heightM * speciesWidthRatio(species) * (0.86 + varA * 0.28);
   const trunkRadiusM = speciesTrunkRadius(species, heightM);

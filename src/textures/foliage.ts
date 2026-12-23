@@ -24,13 +24,13 @@ import {
 
 export const BILLBOARD_ATLAS_COLS = 3;
 export const BILLBOARD_ATLAS_ROWS = 8;
-export const BILLBOARD_CELL_W = 48;
-export const BILLBOARD_CELL_H = 64;
+export const BILLBOARD_CELL_W = 64;
+export const BILLBOARD_CELL_H = 96;
 
 export const IMPOSTOR_ATLAS_COLS = 4;
 export const IMPOSTOR_ATLAS_ROWS = 3;
-export const IMPOSTOR_CELL_W = 96;
-export const IMPOSTOR_CELL_H = 64;
+export const IMPOSTOR_CELL_W = 128;
+export const IMPOSTOR_CELL_H = 80;
 
 export interface FoliageTextureSet {
   conifer: THREE.CanvasTexture;
@@ -52,6 +52,11 @@ export interface FoliageTextureSet {
   mushroom: THREE.CanvasTexture;
   shoreReed: THREE.CanvasTexture;
   sedge: THREE.CanvasTexture;
+  juniper: THREE.CanvasTexture;
+  heather: THREE.CanvasTexture;
+  blueberry: THREE.CanvasTexture;
+  alpineMoss: THREE.CanvasTexture;
+  lichenBoulder: THREE.CanvasTexture;
   coniferClump: THREE.CanvasTexture;
   broadleafClump: THREE.CanvasTexture;
   mixedClump: THREE.CanvasTexture;
@@ -219,26 +224,80 @@ function buildGrassTuftTexture(): THREE.CanvasTexture {
 }
 
 function buildDwarfPineTexture(): THREE.CanvasTexture {
-  const out = 96;
+  const out = 128;
   const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
   const w = hi.width;
   const h = hi.height;
-  // Sprawling low krummholz pine cushions
-  for (let i = 0; i < 42; i++) {
-    const r1 = hash1D(i * 23, 1901);
-    const r2 = hash1D(i * 41, 1907);
-    const cx = w * (0.1 + r1 * 0.8);
-    const cy = h * (0.38 + r2 * 0.56);
-    const span = w * (0.09 + r1 * 0.11);
-    const height = h * (0.08 + r2 * 0.1);
-    const shade = hash1D(i * 59, 1913) - (cy > h * 0.72 ? 0.22 : 0.04);
-    ctx.fillStyle = pickFoliageColor(Math.max(0, Math.min(1, shade)));
+  const minX = w * 0.08;
+  const maxX = w * 0.92;
+
+  // Low gnarled twisting krummholz woody stems near ground base
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 8; i++) {
+    const t = i / 7;
+    const x0 = w * (0.40 + (t - 0.5) * 0.24);
+    const x1 = w * (0.18 + t * 0.64);
+    const y1 = h * (0.58 + hash1D(i * 37, 1903) * 0.22);
+    ctx.strokeStyle = i % 2 === 0 ? 'rgb(62,48,32)' : 'rgb(48,38,26)';
+    ctx.lineWidth = 7 + (i % 3) * 2;
     ctx.beginPath();
-    ctx.moveTo(cx, cy - height);
-    ctx.lineTo(cx - span, cy + height * 0.6);
-    ctx.lineTo(cx + span, cy + height * 0.6);
-    ctx.closePath();
+    ctx.moveTo(x0, h * 0.98);
+    ctx.quadraticCurveTo((x0 + x1) * 0.5, h * 0.80, x1, y1);
+    ctx.stroke();
+  }
+
+  // Organic layered feathery pine-needle cushions (no giant flat triangles, padded away from edges)
+  const pads = 18;
+  for (let p = 0; p < pads; p++) {
+    const r1 = hash1D(p * 23, 1901);
+    const r2 = hash1D(p * 41, 1907);
+    const arch = Math.sin(r1 * Math.PI);
+    const cx = Math.max(minX + w * 0.09, Math.min(maxX - w * 0.09, w * (0.16 + r1 * 0.68)));
+    const cy = h * (0.90 - r2 * (0.14 + arch * 0.38));
+    const rx = w * (0.08 + hash1D(p * 59, 1913) * 0.065);
+    const ry = h * (0.045 + hash1D(p * 71, 1919) * 0.04);
+
+    // Dark shaded underside cushion
+    ctx.fillStyle = 'rgb(28,38,16)';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + ry * 0.28, rx * 0.95, ry * 0.85, (r1 - 0.5) * 0.25, 0, Math.PI * 2);
     ctx.fill();
+
+    // Feathery needle sprigs radiating from each bough cushion
+    const needles = 22;
+    for (let k = 0; k < needles; k++) {
+      const nr1 = hash1D(p * 113 + k * 19, 1923);
+      const nr2 = hash1D(p * 131 + k * 31, 1929);
+      const ang = -Math.PI * (0.08 + nr1 * 0.84);
+      const dist = 0.2 + nr2 * 0.8;
+      const sx = cx + Math.cos(ang) * rx * dist * 0.72;
+      const sy = cy + Math.sin(ang) * ry * dist * 0.55;
+      const eRx = 8 + nr2 * 7;
+      const eRy = 5 + nr1 * 4;
+      const ex = Math.max(minX + eRx, Math.min(maxX - eRx, sx + Math.cos(ang) * (18 + nr2 * 22)));
+      const ey = Math.max(h * 0.14, Math.min(h * 0.98, sy + Math.sin(ang) * (14 + nr1 * 18)));
+      const shade = hash1D(p * 151 + k * 43, 1933) + (cy < h * 0.62 ? 0.10 : -0.14);
+      const col = pickFoliageColor(Math.max(0, Math.min(1, shade)));
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 4.5 + nr1 * 3.0;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy + 6);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.ellipse(
+        (sx + ex) * 0.5,
+        (sy + ey) * 0.5,
+        eRx,
+        eRy,
+        ang * 0.4,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+    }
   }
   return downscaleAlphaCut(hi, out, out);
 }
@@ -273,22 +332,49 @@ function drawSpruceSilhouette(
   halfW: number,
   seed: number,
   darkBias: number,
+  minX: number,
+  maxX: number,
 ): void {
-  const tiers = 10;
+  const hSpan = botY - topY;
+  // Thin shaded inner trunk spine
+  ctx.fillStyle = 'rgb(44,34,22)';
+  ctx.fillRect(cx - Math.max(1.5, halfW * 0.08), topY + hSpan * 0.25, Math.max(3, halfW * 0.16), hSpan * 0.75);
+
+  const tiers = 12;
   for (let t = 0; t < tiers; t++) {
     const frac = t / (tiers - 1);
-    const y = topY + (botY - topY) * frac;
-    const span = halfW * (0.12 + Math.pow(frac, 0.82) * 0.88);
-    // Brighter upper spire tips, darker lower shaded skirt
+    const y = topY + hSpan * frac;
+    const span = halfW * (0.14 + Math.pow(frac, 0.82) * 0.86);
     const vertBoost = (1 - frac) * 0.14 - frac * 0.20;
-    const shade = hash1D(seed + t * 17, 2111) * 0.65 + 0.18 + darkBias + vertBoost;
-    ctx.fillStyle = pickFoliageColor(Math.max(0, Math.min(1, shade)));
+    const darkCol = pickFoliageColor(Math.max(0, Math.min(1, 0.12 + darkBias + vertBoost)));
+    const leftX = Math.max(minX, cx - span * 0.82);
+    const rightX = Math.min(maxX, cx + span * 0.82);
+
+    // Recessed dark bough core
+    ctx.fillStyle = darkCol;
     ctx.beginPath();
-    ctx.moveTo(cx, y - (botY - topY) * 0.17);
-    ctx.lineTo(cx - span, y + (botY - topY) * 0.08);
-    ctx.lineTo(cx + span, y + (botY - topY) * 0.08);
+    ctx.moveTo(cx, y - hSpan * 0.10);
+    ctx.lineTo(leftX, y + hSpan * 0.05);
+    ctx.lineTo(rightX, y + hSpan * 0.05);
     ctx.closePath();
     ctx.fill();
+
+    // Irregular feathery drooping boughs on left and right (no stark flat triangles)
+    const boughs = 5 + Math.floor(frac * 5);
+    for (let b = 0; b < boughs; b++) {
+      const bf = boughs === 1 ? 0 : (b / (boughs - 1)) * 2 - 1;
+      const r1 = hash1D(seed + t * 47 + b * 17, 2111);
+      const r2 = hash1D(seed + t * 61 + b * 29, 2129);
+      const bRx = Math.max(2.2, span * (0.18 + r2 * 0.12));
+      const bRy = Math.max(1.8, hSpan * (0.032 + r1 * 0.02));
+      const bx = Math.max(minX + bRx, Math.min(maxX - bRx, cx + bf * span * (0.35 + r1 * 0.65)));
+      const by = y + Math.abs(bf) * hSpan * 0.04 + (r2 - 0.5) * hSpan * 0.025;
+      const shade = r1 * 0.65 + 0.18 + darkBias + vertBoost;
+      ctx.fillStyle = pickFoliageColor(Math.max(0, Math.min(1, shade)));
+      ctx.beginPath();
+      ctx.ellipse(bx, by, bRx, bRy, bf * 0.38, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 }
 
@@ -330,6 +416,12 @@ function drawUnevenClumpCell(
   ctx.rect(offsetX, offsetY, cellW, cellH);
   ctx.clip();
 
+  // Enforce transparent side margins so silhouettes never clip to straight vertical walls
+  const padX = cellW * 0.055;
+  const minX = offsetX + padX;
+  const maxX = offsetX + cellW - padX;
+  const innerW = maxX - minX;
+
   const kindSalt = kind === 'conifer' ? 101 : kind === 'broadleaf' ? 307 : 613;
   const vSalt = variant * 997 + kindSalt;
 
@@ -343,16 +435,18 @@ function drawUnevenClumpCell(
       const r2 = hash1D(idx * 61 + vSalt, 2333);
       const r3 = hash1D(idx * 89 + vSalt, 2357);
 
-      const cx = offsetX + cellW * (0.09 + ((i + 0.18 + r1 * 0.64) / nTrees) * 0.82);
+      const isConifer =
+        kind === 'conifer' || (kind === 'mixed' && ((idx + variant) % 3 !== 1));
+      const halfW = cellW * (isConifer ? 0.08 + r1 * 0.045 : 0.095 + r1 * 0.045);
+      const rawCx = minX + ((i + 0.22 + r1 * 0.56) / nTrees) * innerW;
+      const cx = Math.max(minX + halfW * 0.65, Math.min(maxX - halfW * 0.65, rawCx));
+
       // Strong height modulation across crowns so treetops form a natural jagged skyline (never flat blocks)
       const peakDip = i % 2 === variant % 2 ? 0.03 : 0.18;
       const treeTop =
         offsetY +
-        cellH * (pass === 0 ? 0.04 + r2 * 0.28 + peakDip * 0.6 : 0.12 + r2 * 0.30 + peakDip);
-      const botY = offsetY + cellH * (0.90 + r3 * 0.09);
-
-      const isConifer =
-        kind === 'conifer' || (kind === 'mixed' && ((idx + variant) % 3 !== 1));
+        cellH * (pass === 0 ? 0.05 + r2 * 0.28 + peakDip * 0.6 : 0.13 + r2 * 0.30 + peakDip);
+      const botY = offsetY + cellH * (0.90 + r3 * 0.08);
 
       if (isConifer) {
         drawSpruceSilhouette(
@@ -360,18 +454,21 @@ function drawUnevenClumpCell(
           cx,
           treeTop,
           botY,
-          cellW * (0.09 + r1 * 0.06),
+          halfW,
           idx * 97 + vSalt,
           darkBias,
+          minX,
+          maxX,
         );
       } else {
         const spanH = botY - treeTop;
         const crownY = treeTop + spanH * 0.44;
+        const maxRx = Math.min(halfW, (cx - minX) / 1.12, (maxX - cx) / 1.12);
         drawLeafSilhouette(
           ctx,
           cx,
           crownY,
-          cellW * (0.11 + r1 * 0.06),
+          Math.max(4, maxRx),
           spanH * 0.44,
           idx * 113 + vSalt,
           darkBias,
@@ -1101,6 +1198,229 @@ function buildBillboardAtlasFromNearTextures(
   return atlasTex;
 }
 
+function downsampleAlphaCutout(hi: HTMLCanvasElement, outW: number, outH: number): THREE.CanvasTexture {
+  const { canvas, ctx: outCtx } = makeCanvas(outW, outH);
+  const w = hi.width;
+  const h = hi.height;
+  const src = hi.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const img = outCtx.createImageData(outW, outH);
+  const dst = img.data;
+  for (let y = 0; y < outH; y++) {
+    const sy = Math.min(h - 1, y * 4);
+    for (let x = 0; x < outW; x++) {
+      const sx = Math.min(w - 1, x * 4);
+      const si = (sy * w + sx) * 4;
+      const di = (y * outW + x) * 4;
+      dst[di] = src[si];
+      dst[di + 1] = src[si + 1];
+      dst[di + 2] = src[si + 2];
+      dst[di + 3] = src[si + 3] >= 128 ? 255 : 0;
+    }
+  }
+  outCtx.putImageData(img, 0, 0);
+  return makeNearestTexture(canvas, false, true);
+}
+
+/** Low spreading Carpathian juniper cushion shrub with dark olive/blue-green sprays. */
+function buildJuniperTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  // Gnarled woody base stems hugging ground
+  ctx.strokeStyle = 'rgb(62,52,40)';
+  ctx.lineWidth = 10;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 6; i++) {
+    const r = hash1D(i * 19, 3511);
+    ctx.beginPath();
+    ctx.moveTo(w * 0.5, h * 0.96);
+    ctx.lineTo(w * (0.14 + r * 0.72), h * (0.58 + hash1D(i * 31, 3517) * 0.24));
+    ctx.stroke();
+  }
+  const palette = ['rgb(32,48,34)', 'rgb(40,60,42)', 'rgb(52,68,48)', 'rgb(46,66,54)', 'rgb(62,76,56)'];
+  for (let i = 0; i < 72; i++) {
+    const rx = hash1D(i * 23, 3527);
+    const ry = hash1D(i * 37, 3529);
+    const spread = 1 - Math.abs(rx - 0.5) * 1.45;
+    const x = w * (0.08 + rx * 0.84);
+    const y = h * (0.94 - ry * (0.34 + Math.max(0, spread) * 0.26));
+    const col = palette[Math.floor(hash1D(i * 53, 3533) * palette.length) % palette.length];
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.ellipse(x, y, 16 + rx * 10, 7 + ry * 5, (rx - 0.5) * 0.65, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Sparse tiny muted slate-blue juniper berries
+  ctx.fillStyle = 'rgb(56,66,82)';
+  for (let i = 0; i < 10; i++) {
+    const x = w * (0.20 + hash1D(i * 61, 3541) * 0.60);
+    const y = h * (0.60 + hash1D(i * 71, 3547) * 0.26);
+    ctx.beginPath();
+    ctx.arc(x, y, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Low woody alpine heather shrub with muted dusty-mauve blossom spikes. */
+function buildHeatherTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 42; i++) {
+    const rx = hash1D(i * 17, 3607);
+    const rh = hash1D(i * 29, 3613);
+    const x0 = w * (0.14 + rx * 0.72);
+    const x1 = x0 + (rx - 0.5) * 54 + (rh - 0.5) * 28;
+    const y1 = h * (0.34 + rh * 0.34);
+    ctx.strokeStyle = i % 3 === 0 ? 'rgb(54,58,34)' : 'rgb(64,52,38)';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(x0, h * 0.98);
+    ctx.quadraticCurveTo((x0 + x1) * 0.5, h * 0.72, x1, y1);
+    ctx.stroke();
+
+    // Small muted foliage clusters along stem
+    ctx.fillStyle = i % 2 === 0 ? 'rgb(44,58,32)' : 'rgb(58,64,34)';
+    for (let k = 0; k < 3; k++) {
+      const t = 0.35 + k * 0.22;
+      const lx = x0 + (x1 - x0) * t;
+      const ly = h * 0.96 + (y1 - h * 0.96) * t;
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, 10, 6, (rx - 0.5) * 0.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Muted dusty heather-mauve blossoms near tips (no neon magenta)
+    if (hash1D(i * 43, 3623) > 0.28) {
+      const br = hash1D(i * 59, 3631);
+      ctx.fillStyle = br > 0.65 ? 'rgb(118,86,102)' : br > 0.3 ? 'rgb(98,74,88)' : 'rgb(84,66,76)';
+      for (let k = 0; k < 3; k++) {
+        ctx.beginPath();
+        ctx.arc(x1 + (k - 1) * 5, y1 + (k % 2) * 7, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Compact Carpathian bilberry/blueberry shrub with muted green & russet leaves. */
+function buildBlueberryTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 36; i++) {
+    const rx = hash1D(i * 19, 3701);
+    const ry = hash1D(i * 31, 3709);
+    const x0 = w * (0.18 + rx * 0.64);
+    const x1 = x0 + (rx - 0.5) * 62;
+    const y1 = h * (0.42 + ry * 0.32);
+    ctx.strokeStyle = 'rgb(52,58,34)';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(x0, h * 0.98);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+  }
+  const leaves = ['rgb(44,68,34)', 'rgb(56,78,36)', 'rgb(70,84,38)', 'rgb(96,68,38)', 'rgb(82,58,36)'];
+  for (let i = 0; i < 64; i++) {
+    const rx = hash1D(i * 23, 3719);
+    const ry = hash1D(i * 41, 3727);
+    const x = w * (0.12 + rx * 0.76);
+    const y = h * (0.42 + ry * 0.50);
+    const roll = hash1D(i * 53, 3733);
+    // ~20% russet-bronze alpine bilberry accent leaves
+    const idx = roll > 0.80 ? 3 + (i % 2) : i % 3;
+    ctx.fillStyle = leaves[idx];
+    ctx.beginPath();
+    ctx.ellipse(x, y, 12 + rx * 6, 8 + ry * 4, (rx - 0.5) * 1.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Tiny dark indigo berries tucked inside foliage
+  ctx.fillStyle = 'rgb(44,48,74)';
+  for (let i = 0; i < 9; i++) {
+    const x = w * (0.24 + hash1D(i * 67, 3739) * 0.52);
+    const y = h * (0.56 + hash1D(i * 73, 3761) * 0.28);
+    ctx.beginPath();
+    ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Low olive-green alpine cushion moss tuft hugging ground and ridges. */
+function buildAlpineMossTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  const palette = ['rgb(52,66,34)', 'rgb(66,78,36)', 'rgb(78,86,40)', 'rgb(42,56,28)', 'rgb(92,90,46)'];
+  for (let i = 0; i < 56; i++) {
+    const rx = hash1D(i * 17, 3803);
+    const ry = hash1D(i * 29, 3821);
+    const arch = 1 - Math.abs(rx - 0.5) * 1.65;
+    const x = w * (0.08 + rx * 0.84);
+    const y = h * (0.98 - ry * (0.16 + Math.max(0, arch) * 0.26));
+    ctx.fillStyle = palette[Math.floor(hash1D(i * 47, 3823) * palette.length) % palette.length];
+    ctx.beginPath();
+    ctx.ellipse(x, y, 18 + rx * 10, 10 + ry * 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Angular weathered alpine boulder flecked with pale yellow-green & grey crustose lichen. */
+function buildLichenBoulderTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  // Base angular boulder silhouette
+  ctx.fillStyle = 'rgb(88,88,82)';
+  ctx.beginPath();
+  ctx.moveTo(w * 0.08, h * 0.98);
+  ctx.lineTo(w * 0.14, h * 0.58);
+  ctx.lineTo(w * 0.36, h * 0.34);
+  ctx.lineTo(w * 0.68, h * 0.38);
+  ctx.lineTo(w * 0.88, h * 0.62);
+  ctx.lineTo(w * 0.92, h * 0.98);
+  ctx.closePath();
+  ctx.fill();
+  // Shaded lower/side facets for chunky PS1 form
+  ctx.fillStyle = 'rgb(64,66,64)';
+  ctx.beginPath();
+  ctx.moveTo(w * 0.58, h * 0.37);
+  ctx.lineTo(w * 0.88, h * 0.62);
+  ctx.lineTo(w * 0.92, h * 0.98);
+  ctx.lineTo(w * 0.48, h * 0.98);
+  ctx.lineTo(w * 0.44, h * 0.64);
+  ctx.closePath();
+  ctx.fill();
+  // Lit upper-left facet
+  ctx.fillStyle = 'rgb(112,110,98)';
+  ctx.beginPath();
+  ctx.moveTo(w * 0.18, h * 0.60);
+  ctx.lineTo(w * 0.36, h * 0.34);
+  ctx.lineTo(w * 0.62, h * 0.38);
+  ctx.lineTo(w * 0.46, h * 0.58);
+  ctx.closePath();
+  ctx.fill();
+  // Muted yellow-green & grey-green lichen patches
+  const lichen = ['rgb(108,116,74)', 'rgb(122,126,84)', 'rgb(92,102,72)'];
+  for (let i = 0; i < 22; i++) {
+    const x = w * (0.20 + hash1D(i * 31, 3907) * 0.58);
+    const y = h * (0.40 + hash1D(i * 43, 3911) * 0.46);
+    ctx.fillStyle = lichen[i % lichen.length];
+    ctx.beginPath();
+    ctx.ellipse(x, y, 10 + (i % 4) * 4, 6 + (i % 3) * 3, hash1D(i * 59, 3917) * Math.PI, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
 export function createFoliageTextures(): FoliageTextureSet {
   const conifer = buildConiferTexture();
   const broadleaf = buildLeafCrown(128, 1701, false);
@@ -1121,6 +1441,11 @@ export function createFoliageTextures(): FoliageTextureSet {
   const mushroom = buildMushroomTexture();
   const shoreReed = buildShoreReedTexture();
   const sedge = buildSedgeTexture();
+  const juniper = buildJuniperTexture();
+  const heather = buildHeatherTexture();
+  const blueberry = buildBlueberryTexture();
+  const alpineMoss = buildAlpineMossTexture();
+  const lichenBoulder = buildLichenBoulderTexture();
   const coniferClump = buildClumpTexture('conifer');
   const broadleafClump = buildClumpTexture('broadleaf');
   const mixedClump = buildClumpTexture('mixed');
@@ -1155,6 +1480,11 @@ export function createFoliageTextures(): FoliageTextureSet {
     mushroom,
     shoreReed,
     sedge,
+    juniper,
+    heather,
+    blueberry,
+    alpineMoss,
+    lichenBoulder,
     coniferClump,
     broadleafClump,
     mixedClump,
@@ -1180,6 +1510,11 @@ export function createFoliageTextures(): FoliageTextureSet {
       mushroom.dispose();
       shoreReed.dispose();
       sedge.dispose();
+      juniper.dispose();
+      heather.dispose();
+      blueberry.dispose();
+      alpineMoss.dispose();
+      lichenBoulder.dispose();
       coniferClump.dispose();
       broadleafClump.dispose();
       mixedClump.dispose();

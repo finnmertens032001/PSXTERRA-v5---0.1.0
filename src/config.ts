@@ -89,12 +89,11 @@ export interface AppConfig {
   MAX_BLOB_SHADOWS: number;            // Max instanced dithered ellipse blob decals. Very low.
 
   // Life & Head-bob
-  ENABLE_LIFE: boolean;                // Master toggle for birds, particles, mist. Low.
+  ENABLE_LIFE: boolean;                // Master toggle for birds and particles. Low.
   ENABLE_BIRDS: boolean;               // Instanced pixel-sprite flocks/bats (<=20). Very low.
   MAX_BIRDS: number;                   // Cap on active birds/bats. Very low.
   ENABLE_PARTICLES: boolean;           // Butterflies/fireflies/pollen (<=200). Very low.
   MAX_PARTICLES: number;               // Cap on active ambient particles. Very low.
-  ENABLE_MORNING_MIST: boolean;        // Low dawn valley/river mist billboards. Low.
   ENABLE_HEAD_BOB: boolean;            // Subtle walking camera bob. Free.
 
   // Ambient Audio
@@ -241,7 +240,6 @@ export const DEFAULT_CONFIG: AppConfig = {
   MAX_BIRDS: 18,
   ENABLE_PARTICLES: true,
   MAX_PARTICLES: 180,
-  ENABLE_MORNING_MIST: true,
   ENABLE_HEAD_BOB: true,
 
   ENABLE_AUDIO: true,

@@ -56,7 +56,12 @@ export type GroundFloraKind =
   | 'sedge'
   | 'sapling'
   | 'mushroom'
-  | 'fallenLog';
+  | 'fallenLog'
+  | 'juniper'
+  | 'heather'
+  | 'blueberry'
+  | 'alpineMoss'
+  | 'lichenBoulder';
 
 export interface ForestField {
   tile: TileCoord;
@@ -837,9 +842,59 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
             continue;
           }
 
-          // 3. Sparse rock, sand, dry banks, soil, and high alpine ridges
-          if (isRock || isSand || isDryBank || (altRatio > 0.88 && !isForestCore)) {
-            const sparseBase = isSand ? 0.10 : isDryBank ? 0.14 : isRock ? 0.18 : 0.20;
+          // 3. Living Carpathian subalpine & alpine flora (strictly gated above wavy altRatio >= 0.84; cliffs stay bare)
+          if (!isSand && !isDryBank && altRatio >= 0.84 && !isForestCore && slopeDeg < 34) {
+            const patchN = fbm2D(wx * 0.022, wz * 0.022, 2, patchSeed + 833);
+            const shrubCluster = fbm2D(wx * 0.036, wz * 0.036, 2, patchSeed + 857);
+            const flCluster = fbm2D(wx * 0.048, wz * 0.048, 2, patchSeed + 877);
+            const isSummit = altRatio >= 1.00;
+            const rockPenalty = slopeDeg > 28 ? 0.55 : isRock ? 0.72 : 1.0;
+
+            if (!isSummit) {
+              // Subalpine zone: patches of juniper, heather, blueberry shrubs with grass & moss between
+              const subProb = clamp((0.68 + shrubCluster * 0.18) * rockPenalty * dScaleClamped, 0.0, 0.88);
+              if (groundRoll < subProb) {
+                if (shrubCluster > 0.48 && slopeDeg < 29) {
+                  if (varT > 0.64) pushGround('juniper', 0.58 + varS * 0.56, 1.35 + varS * 1.15);
+                  else if (varT > 0.36) pushGround('heather', 0.34 + varS * 0.28, 0.78 + varS * 0.56);
+                  else if (varT > 0.14) pushGround('blueberry', 0.36 + varS * 0.28, 0.80 + varS * 0.58);
+                  else pushGround('bush', 0.76 + varS * 0.56, 1.18 + varS * 0.86);
+                } else if (varT > 0.90) {
+                  pushGround('lichenBoulder', 0.44 + varS * 0.52, 0.76 + varS * 0.82);
+                } else if (varT > 0.78) {
+                  pushGround('alpineMoss', 0.18 + varS * 0.16, 0.68 + varS * 0.54);
+                } else if (varT > 0.44) {
+                  pushGround('dryTuft', 0.34 + varS * 0.30, 0.68 + varS * 0.52);
+                } else {
+                  pushGround('grass', 0.32 + varS * 0.26, 0.70 + varS * 0.48);
+                }
+              }
+            } else {
+              // Alpine & summit zone: short meadow grass, dry golden-brown tufts, moss, small flowers, lichen boulders
+              const alpProb = clamp((0.66 + (1 - slopeDeg / 42) * 0.16) * rockPenalty * dScaleClamped, 0.0, 0.86);
+              if (groundRoll < alpProb) {
+                if (varT > 0.87) {
+                  pushGround('lichenBoulder', 0.42 + varS * 0.58, 0.74 + varS * 0.94);
+                } else if (varT > 0.81) {
+                  pushGround('stone', 0.28 + varS * 0.30, 0.56 + varS * 0.54);
+                } else if (varT > 0.68) {
+                  pushGround('alpineMoss', 0.16 + varS * 0.16, 0.66 + varS * 0.56);
+                } else if (flCluster > 0.64 && varT > 0.52 && slopeDeg < 24) {
+                  const useCool = patchN > 0.52;
+                  pushGround(useCool ? 'wildflowerCool' : 'wildflower', 0.26 + varS * 0.20, 0.56 + varS * 0.38);
+                } else if (varT > 0.26 || patchN > 0.58) {
+                  pushGround('dryTuft', 0.30 + varS * 0.28, 0.66 + varS * 0.48);
+                } else {
+                  pushGround('grass', 0.28 + varS * 0.24, 0.66 + varS * 0.46);
+                }
+              }
+            }
+            continue;
+          }
+
+          // 3b. Sparse lowland rock, sand, and dry banks
+          if (isRock || isSand || isDryBank) {
+            const sparseBase = isSand ? 0.10 : isDryBank ? 0.14 : 0.18;
             const sparseProb = clamp(sparseBase * dScaleClamped, 0.0, 0.34);
             if (groundRoll < sparseProb) {
               if (varT > 0.52) pushGround('stone', 0.30 + varS * 0.36, 0.58 + varS * 0.62);

@@ -1,7 +1,7 @@
 /**
  * Orchestrates living-world systems:
  * - GameClock, WeatherSystem, SkySystem, Vegetation (procedural undergrowth),
- *   BakedTreeRenderer, BlobShadowSystem, BirdFlock, AmbientParticles, MorningMist, SunnyGladeFx
+ *   BakedTreeRenderer, BlobShadowSystem, BirdFlock, AmbientParticles, SunnyGladeFx
  */
 
 import * as THREE from 'three';
@@ -20,7 +20,6 @@ import { BlobShadowSystem, type BlobCaster } from './blobShadows';
 import { computeCelestialState, type CelestialState } from './celestial';
 import { samplePaletteByElevation } from './dayPalette';
 import { BirdFlock } from './life/birds';
-import { MorningMist } from './life/mist';
 import { AmbientParticles } from './life/particles';
 import { SkySystem } from './sky';
 import { computeGoldenHourFactor, sampleSunnyGladeBlend, type SunnyGladeSite } from './sunnyGlade';
@@ -61,7 +60,6 @@ export class WorldManager {
   readonly blobShadows: BlobShadowSystem;
   private readonly birds: BirdFlock;
   private readonly particles: AmbientParticles;
-  private readonly mist: MorningMist;
   private readonly sunnyGladeFx: SunnyGladeFx;
   private readonly sampler: HeightSampler;
   private readonly cfg: AppConfig;
@@ -84,7 +82,6 @@ export class WorldManager {
     this.blobShadows = new BlobShadowSystem(scene, cfg.MAX_BLOB_SHADOWS);
     this.birds = new BirdFlock(scene, cfg.MAX_BIRDS);
     this.particles = new AmbientParticles(scene, cfg.MAX_PARTICLES);
-    this.mist = new MorningMist(scene);
     this.sunnyGladeFx = new SunnyGladeFx(scene, sampler);
   }
 
@@ -95,7 +92,6 @@ export class WorldManager {
   setTerrainMode(isTerrain: boolean): void {
     this.vegetation.setVisible(isTerrain);
     this.bakedTrees.setVisible(isTerrain);
-    this.mist.update(0, false, 90, 12, 0, [], this.weather.getState());
   }
 
   /** Attaches baked map trees (switches VegetationSystem to undergrowth-only) or clears. */
@@ -145,7 +141,6 @@ export class WorldManager {
     this.vegetation.setSunnyGlades([]);
     this.bakedTrees.clear();
     this.bakedTrees.setSunnyGlades([]);
-    this.mist.update(0, false, 90, 12, 0, [], this.weather.getState());
   }
 
   updateFrame(
@@ -155,7 +150,6 @@ export class WorldManager {
     cameraPos: THREE.Vector3,
     origin: WorldOrigin,
     isTerrain: boolean,
-    morningMistEnabled = true,
   ): WorldFrameState {
     this.clock.update(dt);
     const clock = this.clock.getState();
@@ -207,20 +201,6 @@ export class WorldManager {
     this.particles.update(dt, elapsed, lifeOn && this.cfg.ENABLE_PARTICLES, cameraPos, cel.nightFactor, weather);
 
     const waterPts = isTerrain && this.waterSampleProvider ? this.waterSampleProvider() : [];
-    if (isTerrain && lifeOn && waterPts.length > 0 && morningMistEnabled) {
-      this.mist.update(
-        elapsed,
-        this.cfg.ENABLE_MORNING_MIST && morningMistEnabled,
-        cel.sunElevationDeg,
-        clock.hour,
-        pal.fog,
-        waterPts,
-        weather,
-        cameraPos,
-      );
-    } else {
-      this.mist.update(elapsed, false, 90, 12, pal.fog, [], weather, cameraPos);
-    }
 
     let waterDistM = Infinity;
     if (isTerrain && waterPts.length > 0) {
@@ -287,7 +267,6 @@ export class WorldManager {
     this.blobShadows.dispose();
     this.birds.dispose();
     this.particles.dispose();
-    this.mist.dispose();
     this.sunnyGladeFx.dispose();
   }
 }

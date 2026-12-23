@@ -3,30 +3,114 @@
  * - 1 draw call: concentric non-uniform ring terrain mesh (~16k tris) snapped exactly to border heights
  *   with a small downward tuck skirt, textured strictly from the PS1 biome RGBA map (zero raw imagery).
  * - 1 draw call: sparse outer river/lake/sea water surface sheet at matching heights & levels.
- * - 1 draw call: narrow thinning fringe of cheap forest impostors reusing the baked impostor atlas.
- * Zero collision, zero shadows, zero vegetation objects, < 40k triangles total.
+ * - 1 draw call: streamed outer single-tree billboards (<= 500 m) reusing foliage.billboardAtlas,
+ *   matching in-map Tier 2 size, spacing, species, and shading seamlessly across the border.
+ * - 1 draw call: far outer clump impostors (> 500 m) rendered as single camera-facing quads
+ *   (no crossed-quad vertical seam) reusing foliage.impostorAtlas with complementary Bayer cross-fade.
+ * Zero collision, zero shadows, strictly outside the playable map square.
  */
 
 import * as THREE from 'three';
 import { clamp, lerp } from '../core/math';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import {
+  BILLBOARD_ATLAS_COLS,
+  BILLBOARD_ATLAS_ROWS,
+  BILLBOARD_CELL_H,
+  BILLBOARD_CELL_W,
   IMPOSTOR_ATLAS_COLS,
   IMPOSTOR_ATLAS_ROWS,
+  IMPOSTOR_CELL_H,
+  IMPOSTOR_CELL_W,
   type FoliageTextureSet,
 } from '../textures/foliage';
 import {
+  SPECIES_AUTUMN_BROADLEAF,
   SPECIES_BIRCH,
   SPECIES_BROADLEAF,
+  SPECIES_CONIFER,
+  SPECIES_DEAD_TREE,
+  SPECIES_DWARF_PINE,
   SPECIES_PINE,
+  SPECIES_WILLOW,
+  type ForestSpeciesCode,
 } from '../world/forestField';
+import {
+  TREE_CELL_M,
+  TREE_FADE_HALF_M,
+  TREE_ROOT_SINK_M,
+  TREE_TIER_BILLBOARD_END_M,
+} from './bakedTrees';
 import type { OuterLandscapeData } from './mapTypes';
+import {
+  generateOuterTreeCell,
+  isTreeStrictlyOutsideMap,
+  OUTER_BILLBOARD_FRINGE_M,
+  OUTER_BORDER_MARGIN_M,
+  OUTER_MIN_CLUMP_DIST_M,
+  sampleOuterGroundHeight,
+} from './outerLandscapeBuilder';
 
 const RADIAL_FRACS: readonly number[] = [
   0.0, 0.005, 0.012, 0.022, 0.036, 0.056, 0.085, 0.125,
   0.175, 0.24, 0.32, 0.42, 0.54, 0.68, 0.84, 1.0,
 ];
 const SIDE_SEGS = 128;
+
+const BAYER_OUTER_GLSL = `
+float bayer4ThresholdOuter(vec2 fragCoord) {
+  int x = int(mod(fragCoord.x, 4.0));
+  int y = int(mod(fragCoord.y, 4.0));
+  int idx = x + y * 4;
+  if (idx == 0) return 0.0 / 16.0;
+  if (idx == 1) return 8.0 / 16.0;
+  if (idx == 2) return 2.0 / 16.0;
+  if (idx == 3) return 10.0 / 16.0;
+  if (idx == 4) return 12.0 / 16.0;
+  if (idx == 5) return 4.0 / 16.0;
+  if (idx == 6) return 14.0 / 16.0;
+  if (idx == 7) return 6.0 / 16.0;
+  if (idx == 8) return 3.0 / 16.0;
+  if (idx == 9) return 11.0 / 16.0;
+  if (idx == 10) return 1.0 / 16.0;
+  if (idx == 11) return 9.0 / 16.0;
+  if (idx == 12) return 15.0 / 16.0;
+  if (idx == 13) return 7.0 / 16.0;
+  if (idx == 14) return 13.0 / 16.0;
+  return 5.0 / 16.0;
+}
+`;
+
+const OUTER_VARIATION_GLSL = `
+vec3 applyOuterTreeVariation(vec3 col, float hueShift, float brightMult) {
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));
+  vec3 shifted = col + vec3(hueShift * 0.85, hueShift * 0.18, -hueShift * 0.72) * max(0.25, luma * 2.0);
+  return max(vec3(0.0), shifted * brightMult);
+}
+`;
+
+function speciesToBillboardRow(sp: ForestSpeciesCode): number {
+  switch (sp) {
+    case SPECIES_CONIFER:
+      return 0;
+    case SPECIES_BROADLEAF:
+      return 1;
+    case SPECIES_BIRCH:
+      return 2;
+    case SPECIES_DWARF_PINE:
+      return 3;
+    case SPECIES_PINE:
+      return 4;
+    case SPECIES_WILLOW:
+      return 5;
+    case SPECIES_AUTUMN_BROADLEAF:
+      return 6;
+    case SPECIES_DEAD_TREE:
+      return 7;
+    default:
+      return 0;
+  }
+}
 
 function sampleEdgeFloat(arr: Float32Array, t01: number): number {
   const f = clamp(t01, 0, 1) * (arr.length - 1);
@@ -226,19 +310,19 @@ function buildOuterWaterGeometry(data: OuterLandscapeData): { geo: THREE.BufferG
   return { geo, triangles: indices.length / 3 };
 }
 
-function buildImpostorCrossedGeo(): THREE.BufferGeometry {
-  // Base at y=0, top at y=1, width=1 centered at origin (2 crossed planes = 4 tris per cluster)
+/**
+ * Single vertical quad (2 tris total) centered at x=0, base at y=0, top at y=1.
+ * Vertex shader billboards horizontally around Y to face camera (no crossed-quad vertical seam).
+ */
+function buildSingleBillboardGeo(): THREE.BufferGeometry {
   const hw = 0.5;
   const positions = new Float32Array([
     -hw, 0, 0, hw, 0, 0, -hw, 1, 0,
     hw, 0, 0, hw, 1, 0, -hw, 1, 0,
-    0, 0, -hw, 0, 0, hw, 0, 1, -hw,
-    0, 0, hw, 0, 1, hw, 0, 1, -hw,
   ]);
-  // Default UVs span 0..1 across one impostor atlas cell
   const uvs = new Float32Array([
-    0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1,
-    0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1,
+    0, 0, 1, 0, 0, 1,
+    1, 0, 1, 1, 0, 1,
   ]);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
@@ -247,10 +331,241 @@ function buildImpostorCrossedGeo(): THREE.BufferGeometry {
   return geo;
 }
 
+interface OuterBillboardCell {
+  key: string;
+  centerX: number;
+  centerY: number;
+  centerZ: number;
+  radius: number;
+  mats: Float32Array;
+  info: Float32Array;
+  count: number;
+}
+
+interface OuterTreeUniforms {
+  uCameraPos: THREE.IUniform<THREE.Vector3>;
+  uSunDir: THREE.IUniform<THREE.Vector3>;
+  uNightFactor: THREE.IUniform<number>;
+  uBillboardEnd: THREE.IUniform<number>;
+  uFadeHalf: THREE.IUniform<number>;
+  uViewEnd: THREE.IUniform<number>;
+}
+
+function makeOuterBillboardMaterial(
+  map: THREE.Texture,
+  u: OuterTreeUniforms,
+  kind: 'billboard' | 'clump',
+): THREE.MeshLambertMaterial {
+  const isClump = kind === 'clump';
+  const mat = new THREE.MeshLambertMaterial({
+    map,
+    color: 0xffffff,
+    alphaTest: 0.45,
+    side: THREE.DoubleSide,
+    fog: true,
+  });
+  mat.customProgramCacheKey = () => `psx-outer-tree-v2-${kind}`;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uCameraPos = u.uCameraPos;
+    shader.uniforms.uSunDir = u.uSunDir;
+    shader.uniforms.uNightFactor = u.uNightFactor;
+    shader.uniforms.uBillboardEnd = u.uBillboardEnd;
+    shader.uniforms.uFadeHalf = u.uFadeHalf;
+    shader.uniforms.uViewEnd = u.uViewEnd;
+
+    const bbAtlasW = BILLBOARD_ATLAS_COLS * BILLBOARD_CELL_W;
+    const bbAtlasH = BILLBOARD_ATLAS_ROWS * BILLBOARD_CELL_H;
+    const impAtlasW = IMPOSTOR_ATLAS_COLS * IMPOSTOR_CELL_W;
+    const impAtlasH = IMPOSTOR_ATLAS_ROWS * IMPOSTOR_CELL_H;
+
+    const uvRemapVert = isClump
+      ? `
+        float colIdx = aTreeInfo.x;
+        float rowIdx = aTreeInfo.y;
+        float u0 = colIdx / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} + ${(0.5 / impAtlasW).toFixed(6)};
+        float u1 = (colIdx + 1.0) / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} - ${(0.5 / impAtlasW).toFixed(6)};
+        float v1 = 1.0 - rowIdx / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} - ${(0.5 / impAtlasH).toFixed(6)};
+        float v0 = 1.0 - (rowIdx + 1.0) / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} + ${(0.5 / impAtlasH).toFixed(6)};
+        #ifdef USE_MAP
+          vMapUv = vec2(mix(u0, u1, clamp(uv.x, 0.0, 1.0)), mix(v0, v1, clamp(uv.y, 0.0, 1.0)));
+        #endif
+      `
+      : `
+        float colIdx = aTreeInfo.x;
+        float rowIdx = aTreeInfo.y;
+        float u0 = colIdx / ${BILLBOARD_ATLAS_COLS.toFixed(1)} + ${(1.0 / bbAtlasW).toFixed(6)};
+        float u1 = (colIdx + 1.0) / ${BILLBOARD_ATLAS_COLS.toFixed(1)} - ${(1.0 / bbAtlasW).toFixed(6)};
+        float v1 = 1.0 - rowIdx / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} - ${(0.5 / bbAtlasH).toFixed(6)};
+        float v0 = 1.0 - (rowIdx + 1.0) / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} + ${(0.5 / bbAtlasH).toFixed(6)};
+        #ifdef USE_MAP
+          vMapUv = vec2(mix(u0, u1, clamp(uv.x, 0.0, 1.0)), mix(v0, v1, clamp(uv.y, 0.0, 1.0)));
+        #endif
+      `;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform vec3 uCameraPos;
+        uniform float uBillboardEnd;
+        uniform float uFadeHalf;
+        uniform float uViewEnd;
+        attribute vec4 aTreeInfo;
+        varying vec4 vTreeInfo;
+        varying vec2 vQuadUv;
+        varying vec3 vOuterTreeWorldPos;
+        varying vec3 vWorldRight;
+        varying vec3 vRightView;
+        varying vec3 vUpView;`,
+      )
+      .replace(
+        '#include <uv_vertex>',
+        `#include <uv_vertex>
+        vQuadUv = uv;
+        vTreeInfo = aTreeInfo;
+        ${uvRemapVert}`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        #ifdef USE_INSTANCING
+          vec3 instAnchor = instanceMatrix[3].xyz;
+          float instW = length(instanceMatrix[0].xyz);
+          float instH = length(instanceMatrix[1].xyz);
+          vec2 toCam = uCameraPos.xz - instAnchor.xz;
+          float toCamLen = max(0.001, length(toCam));
+          vec2 fwd = toCam / toCamLen;
+          vec2 right = vec2(fwd.y, -fwd.x);
+          vec3 localBill = vec3(
+            right.x * transformed.x * instW,
+            transformed.y * instH,
+            right.y * transformed.x * instW
+          );
+          vOuterTreeWorldPos = instAnchor + localBill;
+          vWorldRight = vec3(right.x, 0.0, right.y);
+          vRightView = normalize((viewMatrix * vec4(vWorldRight, 0.0)).xyz);
+          vUpView = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+        #else
+          vOuterTreeWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          vWorldRight = vec3(1.0, 0.0, 0.0);
+          vRightView = vec3(1.0, 0.0, 0.0);
+          vUpView = vec3(0.0, 1.0, 0.0);
+        #endif`,
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#ifdef USE_INSTANCING
+          vec4 mvPosition = viewMatrix * vec4(vOuterTreeWorldPos, 1.0);
+          ${
+            isClump
+              ? `if (toCamLen < uBillboardEnd - uFadeHalf || toCamLen > uViewEnd + instW) {
+                   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                 } else {
+                   gl_Position = projectionMatrix * mvPosition;
+                 }`
+              : `if (toCamLen > uBillboardEnd + uFadeHalf + instW) {
+                   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                 } else {
+                   gl_Position = projectionMatrix * mvPosition;
+                 }`
+          }
+        #else
+          #include <project_vertex>
+        #endif`,
+      );
+
+    const fadeCode = isClump
+      ? `
+        float camD = length(vOuterTreeWorldPos.xz - uCameraPos.xz);
+        if (camD < uBillboardEnd - uFadeHalf || camD >= uViewEnd) discard;
+        float b = bayer4ThresholdOuter(gl_FragCoord.xy);
+        float tFar = smoothstep(uBillboardEnd - uFadeHalf, uBillboardEnd + uFadeHalf, camD);
+        float tView = smoothstep(uViewEnd - 120.0, uViewEnd, camD);
+        if (b >= tFar || b < tView) discard;
+      `
+      : `
+        float camD = length(vOuterTreeWorldPos.xz - uCameraPos.xz);
+        if (camD >= uBillboardEnd + uFadeHalf) discard;
+        float b = bayer4ThresholdOuter(gl_FragCoord.xy);
+        float tFar = smoothstep(uBillboardEnd - uFadeHalf, uBillboardEnd + uFadeHalf, camD);
+        if (b < tFar) discard;
+      `;
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform vec3 uCameraPos;
+        uniform vec3 uSunDir;
+        uniform float uNightFactor;
+        uniform float uBillboardEnd;
+        uniform float uFadeHalf;
+        uniform float uViewEnd;
+        varying vec4 vTreeInfo;
+        varying vec2 vQuadUv;
+        varying vec3 vOuterTreeWorldPos;
+        varying vec3 vWorldRight;
+        varying vec3 vRightView;
+        varying vec3 vUpView;
+        ${BAYER_OUTER_GLSL}
+        ${OUTER_VARIATION_GLSL}`,
+      )
+      .replace(
+        '#include <alphatest_fragment>',
+        `#include <alphatest_fragment>
+        ${fadeCode}
+        diffuseColor.rgb = applyOuterTreeVariation(diffuseColor.rgb, vTreeInfo.z, vTreeInfo.w);
+        float crownH = clamp(vQuadUv.y, 0.0, 1.0);
+        float sunSide = clamp(dot(vWorldRight, uSunDir), -1.0, 1.0) * (vQuadUv.x - 0.5) * 2.0;
+        float topLit = smoothstep(0.32, 0.95, crownH);
+        float baseDark = smoothstep(0.42, 0.02, crownH);
+        float sunBoost = max(0.0, sunSide) * 0.12 * (1.0 - baseDark * 0.55) * (1.0 - uNightFactor * 0.65);
+        float shadeDim = max(0.0, -sunSide) * 0.12 * (1.0 - uNightFactor * 0.55);
+        float texLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+        float gapShade = 1.0 - (1.0 - smoothstep(0.05, 0.17, texLum)) * 0.15;
+        float crownShade = (0.94 - baseDark * 0.16 + topLit * 0.09 + sunBoost - shadeDim) * gapShade;
+        diffuseColor.rgb *= crownShade;`,
+      )
+      .replace(
+        '#include <normal_fragment_begin>',
+        `#include <normal_fragment_begin>
+        normal = normalize(normal + vUpView * mix(-0.08, 0.22, clamp(vQuadUv.y, 0.0, 1.0)) + vRightView * ((vQuadUv.x - 0.5) * 0.34));
+        nonPerturbedNormal = normal;`,
+      )
+      .replace(
+        '#include <envmap_fragment>',
+        `if (uNightFactor > 0.05) {
+          float nightW = uNightFactor;
+          float nRidgeRim = smoothstep(0.36, 0.96, vQuadUv.y);
+          float nTexLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+          float nGap = clamp(smoothstep(0.44, 0.04, vQuadUv.y) * 0.65 + (1.0 - smoothstep(0.04, 0.16, nTexLum)) * 0.35, 0.0, 1.0);
+          outgoingLight *= mix(1.0, mix(0.82, 1.12, nRidgeRim) * (1.0 - nGap * 0.24), nightW);
+        }
+        #include <envmap_fragment>`,
+      );
+  };
+  return mat;
+}
+
+const _m4 = new THREE.Matrix4();
+const _pos = new THREE.Vector3();
+const _quat = new THREE.Quaternion();
+const _scale = new THREE.Vector3();
+const _frustum = new THREE.Frustum();
+const _projScreen = new THREE.Matrix4();
+const _sphere = new THREE.Sphere();
+
+function outerCellKey(cx: number, cz: number): string {
+  return `${cx},${cz}`;
+}
+
 export class OuterLandscapeRenderer {
   private readonly group = new THREE.Group();
   private readonly shared: PsxSharedUniforms;
   private readonly foliage: FoliageTextureSet;
+
+  private outerData: OuterLandscapeData | null = null;
+  private treeSeed = 0;
 
   private terrainMesh: THREE.Mesh | null = null;
   private terrainMat: THREE.MeshLambertMaterial | null = null;
@@ -259,12 +574,42 @@ export class OuterLandscapeRenderer {
   private waterMesh: THREE.Mesh | null = null;
   private waterMat: THREE.MeshLambertMaterial | null = null;
 
+  private readonly treeUniforms: OuterTreeUniforms = {
+    uCameraPos: { value: new THREE.Vector3() },
+    uSunDir: { value: new THREE.Vector3(0.4, 0.7, 0.3).normalize() },
+    uNightFactor: { value: 0 },
+    uBillboardEnd: { value: Math.max(OUTER_MIN_CLUMP_DIST_M, TREE_TIER_BILLBOARD_END_M) },
+    uFadeHalf: { value: TREE_FADE_HALF_M },
+    uViewEnd: { value: 6600 },
+  };
+
+  // Far (> 500 m) clump impostors — single camera-facing quads (no crossed-quad vertical seam)
   private impostorMesh: THREE.InstancedMesh | null = null;
   private impostorMat: THREE.MeshLambertMaterial | null = null;
   private impostorGeo: THREE.BufferGeometry | null = null;
+  private impostorCount = 0;
 
+  // Near/mid (<= 500 m) single-tree billboards — exact same billboardAtlas as in-map Tier 2 trees
+  private bbMesh: THREE.InstancedMesh | null = null;
+  private bbMat: THREE.MeshLambertMaterial | null = null;
+  private bbGeo: THREE.BufferGeometry | null = null;
+  private bbCapacity = 4096;
+  private bbUsed = 0;
+  private bbCells = new Map<string, OuterBillboardCell>();
+  private bbEmptyCells = new Set<string>();
+  private bbScanX = Infinity;
+  private bbScanZ = Infinity;
+  private bbPackX = Infinity;
+  private bbPackZ = Infinity;
+  private bbPackYaw = Infinity;
+  private bbPackPitch = Infinity;
+  private bbPackDirty = true;
+
+  private lastCamX = Infinity;
+  private lastCamZ = Infinity;
   private waterTime = 0;
-  private triangles = 0;
+  private baseTriangles = 0;
+  private bbTriangles = 0;
 
   constructor(scene: THREE.Scene, shared: PsxSharedUniforms, foliage: FoliageTextureSet) {
     this.shared = shared;
@@ -274,18 +619,280 @@ export class OuterLandscapeRenderer {
   }
 
   get triangleCount(): number {
-    return this.triangles;
+    return this.baseTriangles + this.bbTriangles;
   }
 
   setVisible(visible: boolean): void {
     this.group.visible = visible;
   }
 
-  load(data: OuterLandscapeData | null | undefined): void {
+  setLightingState(sunDir: THREE.Vector3, nightFactor: number): void {
+    this.treeUniforms.uSunDir.value.copy(sunDir).normalize();
+    this.treeUniforms.uNightFactor.value = clamp(nightFactor, 0, 1);
+  }
+
+  /** Synchronizes cutoff distances so outer billboards cover at least 500 m from the camera. */
+  setTierDistances(billboardDistM: number, farForestDistM: number): void {
+    const bb = Math.max(OUTER_MIN_CLUMP_DIST_M, clamp(billboardDistM, 160, 1000));
+    const far = Math.max(bb + 150, clamp(farForestDistM, 600, 8500));
+    if (
+      this.treeUniforms.uBillboardEnd.value === bb &&
+      this.treeUniforms.uViewEnd.value === far
+    ) {
+      return;
+    }
+    this.treeUniforms.uBillboardEnd.value = bb;
+    this.treeUniforms.uViewEnd.value = far;
+    this.bbScanX = Infinity;
+    this.bbPackDirty = true;
+    if (this.outerData && Number.isFinite(this.lastCamX)) {
+      this.warmAround(this.lastCamX, this.lastCamZ);
+    }
+  }
+
+  private ensureBillboardMesh(needed: number): void {
+    if (this.bbMesh && needed <= this.bbCapacity) return;
+    const newCap = Math.max(needed, this.bbMesh ? Math.ceil(this.bbCapacity * 1.5) : 4096);
+    if (!this.bbGeo) {
+      this.bbGeo = buildSingleBillboardGeo();
+    }
+    if (!this.bbMat) {
+      this.bbMat = makeOuterBillboardMaterial(this.foliage.billboardAtlas, this.treeUniforms, 'billboard');
+    }
+    const geo = this.bbGeo.clone();
+    const infoArr = new Float32Array(newCap * 4);
+    const oldMesh = this.bbMesh;
+    if (oldMesh && this.bbUsed > 0) {
+      const oldInfo = oldMesh.geometry.getAttribute('aTreeInfo') as THREE.InstancedBufferAttribute;
+      infoArr.set((oldInfo.array as Float32Array).subarray(0, this.bbUsed * 4));
+    }
+    const infoAttr = new THREE.InstancedBufferAttribute(infoArr, 4);
+    infoAttr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('aTreeInfo', infoAttr);
+
+    const mesh = new THREE.InstancedMesh(geo, this.bbMat, newCap);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = false;
+    if (oldMesh) {
+      if (this.bbUsed > 0) {
+        (mesh.instanceMatrix.array as Float32Array).set(
+          (oldMesh.instanceMatrix.array as Float32Array).subarray(0, this.bbUsed * 16),
+        );
+      }
+      mesh.count = this.bbUsed;
+      this.group.remove(oldMesh);
+      oldMesh.geometry.dispose();
+      oldMesh.dispose();
+    } else {
+      mesh.count = 0;
+    }
+    this.bbMesh = mesh;
+    this.bbCapacity = newCap;
+    this.group.add(mesh);
+  }
+
+  private buildBillboardCell(cx: number, cz: number): OuterBillboardCell | null {
+    const data = this.outerData;
+    if (!data) return null;
+    const trees = generateOuterTreeCell(data, cx, cz, this.treeSeed);
+    if (trees.length === 0) return null;
+
+    const mats = new Float32Array(trees.length * 16);
+    const info = new Float32Array(trees.length * 4);
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    _quat.identity();
+    for (let i = 0; i < trees.length; i++) {
+      const t = trees[i];
+      const baseY = t.wy - TREE_ROOT_SINK_M;
+      if (baseY < minY) minY = baseY;
+      if (baseY + t.heightM > maxY) maxY = baseY + t.heightM;
+      _pos.set(t.wx, baseY, t.wz);
+      _scale.set(t.widthM, t.heightM, t.widthM);
+      _m4.compose(_pos, _quat, _scale);
+      mats.set(_m4.elements, i * 16);
+
+      const o = i * 4;
+      info[o] = t.variantIndex;
+      info[o + 1] = speciesToBillboardRow(t.species);
+      info[o + 2] = t.hueShift;
+      info[o + 3] = t.brightnessMult;
+    }
+
+    const centerX = (cx + 0.5) * TREE_CELL_M;
+    const centerZ = (cz + 0.5) * TREE_CELL_M;
+    const centerY = (minY + maxY) * 0.5;
+    const radius = Math.hypot(TREE_CELL_M * 0.72, (maxY - minY) * 0.5) + 12;
+
+    return {
+      key: outerCellKey(cx, cz),
+      centerX,
+      centerY,
+      centerZ,
+      radius,
+      mats,
+      info,
+      count: trees.length,
+    };
+  }
+
+  private streamBillboardCells(px: number, pz: number, syncAll: boolean): void {
+    const data = this.outerData;
+    if (!data) return;
+
+    const bbEnd = this.treeUniforms.uBillboardEnd.value;
+    const halfM = data.halfM;
+    const fringeMaxM = Math.min(OUTER_BILLBOARD_FRINGE_M, data.extentM * 0.25);
+
+    // Quick reject: player is deep inside map with no outer border within billboard range
+    const distToEdgeX = Math.max(0, halfM - Math.abs(px));
+    const distToEdgeZ = Math.max(0, halfM - Math.abs(pz));
+    const minEdgeDist = Math.min(distToEdgeX, distToEdgeZ);
+    const streamR = bbEnd + TREE_CELL_M * 1.25;
+    if (minEdgeDist > streamR + 32) {
+      if (this.bbCells.size > 0) {
+        this.bbCells.clear();
+        this.bbEmptyCells.clear();
+        this.bbPackDirty = true;
+      }
+      return;
+    }
+
+    const evictR = streamR + TREE_CELL_M * 2.5;
+    for (const [k, c] of this.bbCells.entries()) {
+      if (Math.hypot(c.centerX - px, c.centerZ - pz) > evictR) {
+        this.bbCells.delete(k);
+        this.bbPackDirty = true;
+      }
+    }
+
+    const gx0 = Math.floor((px - streamR) / TREE_CELL_M);
+    const gx1 = Math.floor((px + streamR) / TREE_CELL_M);
+    const gz0 = Math.floor((pz - streamR) / TREE_CELL_M);
+    const gz1 = Math.floor((pz + streamR) / TREE_CELL_M);
+
+    const outerHalf = halfM + fringeMaxM;
+    let built = 0;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    for (let gz = gz0; gz <= gz1; gz++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const minX = gx * TREE_CELL_M;
+        const maxX = minX + TREE_CELL_M;
+        const minZ = gz * TREE_CELL_M;
+        const maxZ = minZ + TREE_CELL_M;
+        // Skip cells wholly inside map or wholly beyond outer fringe
+        if (minX >= -halfM && maxX <= halfM && minZ >= -halfM && maxZ <= halfM) continue;
+        if (maxX < -outerHalf || minX > outerHalf || maxZ < -outerHalf || minZ > outerHalf) continue;
+
+        const cx = minX + TREE_CELL_M * 0.5;
+        const cz = minZ + TREE_CELL_M * 0.5;
+        if (Math.hypot(cx - px, cz - pz) > streamR + TREE_CELL_M * 0.65) continue;
+
+        const k = outerCellKey(gx, gz);
+        if (this.bbCells.has(k) || this.bbEmptyCells.has(k)) continue;
+
+        const cell = this.buildBillboardCell(gx, gz);
+        if (cell) {
+          this.bbCells.set(k, cell);
+          this.bbPackDirty = true;
+        } else {
+          this.bbEmptyCells.add(k);
+        }
+        built++;
+        if (!syncAll && built >= 4) {
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          if (now - t0 >= 3.5) {
+            this.bbScanX = Infinity; // keep pumping next frame
+            return;
+          }
+        }
+      }
+    }
+    this.bbScanX = px;
+    this.bbScanZ = pz;
+  }
+
+  private packBillboardCells(camera: THREE.Camera, px: number, pz: number): void {
+    const bbEnd = this.treeUniforms.uBillboardEnd.value;
+    const crossPad = TREE_FADE_HALF_M + 12;
+    const halfDiag = TREE_CELL_M * 0.72;
+
+    if (this.bbCells.size === 0) {
+      this.bbUsed = 0;
+      if (this.bbMesh) this.bbMesh.count = 0;
+      this.bbTriangles = 0;
+      return;
+    }
+
+    camera.updateMatrixWorld();
+    _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    _frustum.setFromProjectionMatrix(_projScreen);
+
+    let totalNeeded = 0;
+    const visible: OuterBillboardCell[] = [];
+    for (const c of this.bbCells.values()) {
+      const centerDist = Math.hypot(c.centerX - px, c.centerZ - pz);
+      const minD = Math.max(0, centerDist - halfDiag);
+      if (minD > bbEnd + crossPad) continue;
+      if (minD > 90) {
+        _sphere.set(_pos.set(c.centerX, c.centerY, c.centerZ), c.radius);
+        if (!_frustum.intersectsSphere(_sphere)) continue;
+      }
+      visible.push(c);
+      totalNeeded += c.count;
+    }
+
+    if (totalNeeded === 0) {
+      this.bbUsed = 0;
+      if (this.bbMesh) this.bbMesh.count = 0;
+      this.bbTriangles = 0;
+      return;
+    }
+
+    this.ensureBillboardMesh(totalNeeded);
+    const mesh = this.bbMesh!;
+    const dstM = mesh.instanceMatrix.array as Float32Array;
+    const infoAttr = mesh.geometry.getAttribute('aTreeInfo') as THREE.InstancedBufferAttribute;
+    const dstI = infoAttr.array as Float32Array;
+
+    let used = 0;
+    for (let i = 0; i < visible.length; i++) {
+      const c = visible[i];
+      dstM.set(c.mats, used * 16);
+      dstI.set(c.info, used * 4);
+      used += c.count;
+    }
+    this.bbUsed = used;
+    mesh.count = used;
+    mesh.instanceMatrix.clearUpdateRanges();
+    mesh.instanceMatrix.addUpdateRange(0, used * 16);
+    mesh.instanceMatrix.needsUpdate = true;
+    infoAttr.clearUpdateRanges();
+    infoAttr.addUpdateRange(0, used * 4);
+    infoAttr.needsUpdate = true;
+    this.bbTriangles = used * 2;
+  }
+
+  /** Synchronously builds nearby outer billboard cells right after spawn/teleport/map load/distance change. */
+  warmAround(px: number, pz: number): void {
+    this.lastCamX = px;
+    this.lastCamZ = pz;
+    if (!this.outerData) return;
+    this.streamBillboardCells(px, pz, true);
+    this.bbPackDirty = true;
+  }
+
+  load(data: OuterLandscapeData | null | undefined, treeSeed = 0): void {
     this.clear();
     if (!data || data.gridSize < 4 || data.heights.length !== data.gridSize * data.gridSize) {
       return;
     }
+    this.outerData = data;
+    this.treeSeed = treeSeed >>> 0;
 
     // 1. Small PS1 palette biome texture (RGB = forest/meadow/rock/water, A = forest patch density)
     const tex = new THREE.DataTexture(
@@ -316,13 +923,8 @@ export class OuterLandscapeRenderer {
       side: THREE.FrontSide,
       fog: true,
     });
-    mat.customProgramCacheKey = () => 'psx-outer-landscape-v1';
+    mat.customProgramCacheKey = () => 'psx-outer-landscape-v2';
     mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uFogColor = this.shared.uFogColor;
-      shader.uniforms.uOuterInnerHalf = { value: innerHalf };
-      shader.uniforms.uOuterExtent = { value: ext };
-      shader.uniforms.uOuterTotalHalf = { value: outerHalf };
-
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
@@ -339,10 +941,6 @@ export class OuterLandscapeRenderer {
         .replace(
           '#include <common>',
           `#include <common>
-          uniform vec3 uFogColor;
-          uniform float uOuterInnerHalf;
-          uniform float uOuterExtent;
-          uniform float uOuterTotalHalf;
           varying vec3 vOuterWorldPos;`,
         )
         .replace(
@@ -358,18 +956,6 @@ export class OuterLandscapeRenderer {
           float canopyBump = smoothstep(-0.25, 0.72, bumpA * 0.65 + bumpB * 0.35);
           baseCol *= mix(1.0, 0.68 + canopyBump * 0.34, forestMask * 0.78);
           diffuseColor.rgb *= baseCol;`,
-        )
-        .replace(
-          '#include <fog_fragment>',
-          `#include <fog_fragment>
-          // Guarantee the far end of the outer ring fully dissolves into horizon sky colour
-          float overX = max(0.0, abs(vOuterWorldPos.x) - uOuterInnerHalf);
-          float overZ = max(0.0, abs(vOuterWorldPos.z) - uOuterInnerHalf);
-          float outerT = clamp(max(overX, overZ) / max(100.0, uOuterExtent), 0.0, 1.0);
-          float endFade = smoothstep(0.68, 0.985, outerT);
-          if (endFade > 0.001) {
-            gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColor, endFade);
-          }`,
         );
     };
     this.terrainMat = mat;
@@ -381,7 +967,7 @@ export class OuterLandscapeRenderer {
     mesh.renderOrder = -2;
     this.terrainMesh = mesh;
     this.group.add(mesh);
-    this.triangles = ring.triangles;
+    this.baseTriangles = ring.triangles;
 
     // 2. Sparse outer river/lake/sea water surface sheet
     const waterBuilt = buildOuterWaterGeometry(data);
@@ -392,11 +978,8 @@ export class OuterLandscapeRenderer {
         opacity: 0.9,
         fog: true,
       });
-      wMat.customProgramCacheKey = () => 'psx-outer-water-v1';
+      wMat.customProgramCacheKey = () => 'psx-outer-water-v2';
       wMat.onBeforeCompile = (shader) => {
-        shader.uniforms.uFogColor = this.shared.uFogColor;
-        shader.uniforms.uOuterInnerHalf = { value: innerHalf };
-        shader.uniforms.uOuterExtent = { value: ext };
         shader.uniforms.uWaterT = { value: 0 };
         shader.vertexShader = shader.vertexShader
           .replace('#include <common>', '#include <common>\nvarying vec3 vOwPos;')
@@ -404,21 +987,13 @@ export class OuterLandscapeRenderer {
         shader.fragmentShader = shader.fragmentShader
           .replace(
             '#include <common>',
-            '#include <common>\nuniform vec3 uFogColor;\nuniform float uOuterInnerHalf;\nuniform float uOuterExtent;\nuniform float uWaterT;\nvarying vec3 vOwPos;',
+            '#include <common>\nuniform float uWaterT;\nvarying vec3 vOwPos;',
           )
           .replace(
             '#include <map_fragment>',
             `#include <map_fragment>
             float shim = sin(vOwPos.x * 0.015 + uWaterT * 0.65) * cos(vOwPos.z * 0.017 - uWaterT * 0.5) * 0.5 + 0.5;
             diffuseColor.rgb *= 0.88 + shim * 0.22;`,
-          )
-          .replace(
-            '#include <fog_fragment>',
-            `#include <fog_fragment>
-            float wOx = max(0.0, abs(vOwPos.x) - uOuterInnerHalf);
-            float wOz = max(0.0, abs(vOwPos.z) - uOuterInnerHalf);
-            float wFade = smoothstep(0.66, 0.98, clamp(max(wOx, wOz) / max(100.0, uOuterExtent), 0.0, 1.0));
-            if (wFade > 0.001) gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColor, wFade);`,
           );
         wMat.userData.waterTimeUniform = shader.uniforms.uWaterT;
       };
@@ -430,96 +1005,113 @@ export class OuterLandscapeRenderer {
       wMesh.renderOrder = -1;
       this.waterMesh = wMesh;
       this.group.add(wMesh);
-      this.triangles += waterBuilt.triangles;
+      this.baseTriangles += waterBuilt.triangles;
     }
 
-    // 3. Narrow thinning fringe of cheap forest impostors just beyond the border (1 InstancedMesh draw call)
-    const count = Math.floor(data.impostorSites.length / 6);
-    if (count > 0) {
-      const geo = buildImpostorCrossedGeo();
-      const uvOffsetArr = new Float32Array(count * 2);
-      const scaleX = 1 / IMPOSTOR_ATLAS_COLS;
-      const scaleY = 1 / IMPOSTOR_ATLAS_ROWS;
+    // 3. Far (> 500 m) clump impostors: single camera-facing quads (no crossed-quad vertical seam),
+    // filtered strictly outside the playable map even for legacy saved .psxmap v9 files.
+    const rawCount = Math.floor(data.impostorSites.length / 6);
+    if (rawCount > 0) {
+      const validMats: number[] = [];
+      const validInfo: number[] = [];
       const dummy = new THREE.Object3D();
 
-      for (let i = 0; i < count; i++) {
-        const sp = data.impostorSites[i * 6 + 5];
-        // Canvas rows with flipY=true: top=row 2 (conifer), mid=row 1 (broadleaf), bot=row 0 (mixed)
-        const glRow =
+      for (let i = 0; i < rawCount; i++) {
+        const o = i * 6;
+        const x = data.impostorSites[o];
+        const z = data.impostorSites[o + 2];
+        const w = clamp(data.impostorSites[o + 3], 9, 22);
+        const h = clamp(data.impostorSites[o + 4], 10, 30);
+        if (!isTreeStrictlyOutsideMap(x, z, data.halfM, w, OUTER_BORDER_MARGIN_M)) continue;
+
+        const y = sampleOuterGroundHeight(data, x, z);
+        const sp = data.impostorSites[o + 5];
+        // Match BakedTreeRenderer row indices (flipY=true): 0=conifer (top), 1=broadleaf (mid), 2=mixed (bot)
+        const rowIdx =
           sp === SPECIES_BROADLEAF || sp === SPECIES_BIRCH
             ? 1
             : sp === SPECIES_PINE
               ? i % 2 === 0
-                ? 2
-                : 0
-              : 2;
-        const col = i % IMPOSTOR_ATLAS_COLS;
-        uvOffsetArr[i * 2] = col * scaleX;
-        uvOffsetArr[i * 2 + 1] = glRow * scaleY;
-      }
-      geo.setAttribute('aAtlasOff', new THREE.InstancedBufferAttribute(uvOffsetArr, 2));
-      this.impostorGeo = geo;
+                ? 0
+                : 2
+              : 0;
+        const colIdx = i % IMPOSTOR_ATLAS_COLS;
+        const hueShift = (((i * 73) % 101) / 100 - 0.5) * 0.08;
+        const brightMult = 0.9 + (((i * 41) % 101) / 100) * 0.2;
 
-      const iMat = new THREE.MeshLambertMaterial({
-        map: this.foliage.impostorAtlas,
-        alphaTest: 0.44,
-        side: THREE.DoubleSide,
-        fog: true,
-      });
-      iMat.customProgramCacheKey = () => 'psx-outer-impostors-v1';
-      iMat.onBeforeCompile = (shader) => {
-        shader.vertexShader = shader.vertexShader
-          .replace(
-            '#include <common>',
-            '#include <common>\nattribute vec2 aAtlasOff;\nvarying vec2 vImpUv;',
-          )
-          .replace(
-            '#include <uv_vertex>',
-            `#include <uv_vertex>
-            vImpUv = aAtlasOff + uv * vec2(${scaleX.toFixed(6)}, ${scaleY.toFixed(6)});`,
-          );
-        shader.fragmentShader = shader.fragmentShader
-          .replace('#include <common>', '#include <common>\nvarying vec2 vImpUv;')
-          .replace(
-            '#include <map_fragment>',
-            `vec4 impCol = texture2D(map, vImpUv);
-            diffuseColor *= impCol;`,
-          );
-      };
-      this.impostorMat = iMat;
-
-      const iMesh = new THREE.InstancedMesh(geo, iMat, count);
-      for (let i = 0; i < count; i++) {
-        const o = i * 6;
-        const x = data.impostorSites[o];
-        const y = data.impostorSites[o + 1];
-        const z = data.impostorSites[o + 2];
-        const w = data.impostorSites[o + 3];
-        const h = data.impostorSites[o + 4];
-        dummy.position.set(x, y - 1.6, z);
-        dummy.rotation.set(0, ((i * 2.39996) % (Math.PI * 2)), 0);
+        dummy.position.set(x, y - TREE_ROOT_SINK_M, z);
+        dummy.rotation.set(0, 0, 0);
         dummy.scale.set(w, h, w);
         dummy.updateMatrix();
-        iMesh.setMatrixAt(i, dummy.matrix);
+        for (let k = 0; k < 16; k++) validMats.push(dummy.matrix.elements[k]);
+        validInfo.push(colIdx, rowIdx, hueShift, brightMult);
       }
-      iMesh.instanceMatrix.needsUpdate = true;
-      iMesh.castShadow = false;
-      iMesh.receiveShadow = false;
-      iMesh.frustumCulled = false;
-      this.impostorMesh = iMesh;
-      this.group.add(iMesh);
-      this.triangles += count * 4;
+
+      const count = validInfo.length / 4;
+      if (count > 0) {
+        const geo = buildSingleBillboardGeo();
+        geo.setAttribute('aTreeInfo', new THREE.InstancedBufferAttribute(new Float32Array(validInfo), 4));
+        this.impostorGeo = geo;
+
+        const iMat = makeOuterBillboardMaterial(this.foliage.impostorAtlas, this.treeUniforms, 'clump');
+        this.impostorMat = iMat;
+
+        const iMesh = new THREE.InstancedMesh(geo, iMat, count);
+        (iMesh.instanceMatrix.array as Float32Array).set(validMats);
+        iMesh.instanceMatrix.needsUpdate = true;
+        iMesh.castShadow = false;
+        iMesh.receiveShadow = false;
+        iMesh.frustumCulled = false;
+        this.impostorMesh = iMesh;
+        this.impostorCount = count;
+        this.group.add(iMesh);
+        this.baseTriangles += count * 2;
+      }
     }
   }
 
-  update(dt: number): void {
+  update(dt: number, camera?: THREE.Camera, playerPos?: THREE.Vector3): void {
     if (!this.group.visible) return;
     this.waterTime += dt;
     const u = this.waterMat?.userData.waterTimeUniform as THREE.IUniform<number> | undefined;
     if (u) u.value = this.waterTime;
+
+    if (!camera || !playerPos) return;
+    this.treeUniforms.uCameraPos.value.copy(camera.position);
+    this.lastCamX = playerPos.x;
+    this.lastCamZ = playerPos.z;
+
+    if (!this.outerData) return;
+
+    if (
+      !Number.isFinite(this.bbScanX) ||
+      Math.hypot(playerPos.x - this.bbScanX, playerPos.z - this.bbScanZ) > 32
+    ) {
+      this.streamBillboardCells(playerPos.x, playerPos.z, false);
+    }
+
+    const yaw = camera.rotation.y;
+    const pitch = camera.rotation.x;
+    const camMoved = !Number.isFinite(this.bbPackX)
+      ? Infinity
+      : Math.hypot(playerPos.x - this.bbPackX, playerPos.z - this.bbPackZ);
+    const camTurned = Math.abs(yaw - this.bbPackYaw) + Math.abs(pitch - this.bbPackPitch);
+    if (this.bbPackDirty || camMoved > 2.0 || camTurned > 0.03) {
+      this.packBillboardCells(camera, playerPos.x, playerPos.z);
+      this.bbPackDirty = false;
+      this.bbPackX = playerPos.x;
+      this.bbPackZ = playerPos.z;
+      this.bbPackYaw = yaw;
+      this.bbPackPitch = pitch;
+    }
+  }
+
+  getOuterTreeCounts(): { billboards: number; clumps: number } {
+    return { billboards: this.bbUsed, clumps: this.impostorCount };
   }
 
   clear(): void {
+    this.outerData = null;
     if (this.terrainMesh) {
       this.group.remove(this.terrainMesh);
       this.terrainMesh.geometry.dispose();
@@ -547,7 +1139,27 @@ export class OuterLandscapeRenderer {
     this.impostorGeo = null;
     this.impostorMat?.dispose();
     this.impostorMat = null;
-    this.triangles = 0;
+    this.impostorCount = 0;
+
+    if (this.bbMesh) {
+      this.group.remove(this.bbMesh);
+      this.bbMesh.geometry.dispose();
+      this.bbMesh.dispose();
+      this.bbMesh = null;
+    }
+    this.bbGeo?.dispose();
+    this.bbGeo = null;
+    this.bbMat?.dispose();
+    this.bbMat = null;
+    this.bbUsed = 0;
+    this.bbCells.clear();
+    this.bbEmptyCells.clear();
+    this.bbScanX = Infinity;
+    this.bbPackX = Infinity;
+    this.bbPackDirty = true;
+
+    this.baseTriangles = 0;
+    this.bbTriangles = 0;
   }
 
   dispose(): void {

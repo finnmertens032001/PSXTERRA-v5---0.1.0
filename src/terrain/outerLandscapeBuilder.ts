@@ -13,12 +13,30 @@
 
 import { clamp, lerp } from '../core/math';
 import { fbm2D, hash2D } from '../core/noise';
+import {
+  computeAlpineZoneWeights,
+  computeCarpathianAlpineRgb,
+  computeLocalTreeLineM,
+  sampleKrummholzPatchNoise,
+} from '../world/alpineZones';
 import { computeBiomeSeed } from '../world/biomeEcology';
 import {
+  computeTreeVisualSeed,
+  hashId01,
+  MAX_BAKED_TREE_HEIGHT_M,
+  speciesWidthRatio,
+  TREE_CELL_M,
+  TREE_SPACING_M,
+} from './bakedTrees';
+import {
+  decodeTreeHeightM,
+  SPECIES_AUTUMN_BROADLEAF,
   SPECIES_BIRCH,
   SPECIES_BROADLEAF,
   SPECIES_CONIFER,
+  SPECIES_DEAD_TREE,
   SPECIES_PINE,
+  type ForestSpeciesCode,
 } from '../world/forestField';
 import type { FlowAnalysis } from './flowHydrology';
 import { sampleHeightfieldWorld, transformElevWithSliders } from './heightfield';
@@ -39,6 +57,10 @@ export const OUTER_GRID_SIZE = 128;
 export const OUTER_BORDER_SAMPLES = 128;
 export const OUTER_BLEND_BAND_M = 320;
 export const OUTER_MAX_IMPOSTORS = 1100;
+export const OUTER_BORDER_MARGIN_M = 2.0;
+export const OUTER_BILLBOARD_FRINGE_M = 440;
+export const OUTER_CLUMP_FRINGE_MAX_M = 440;
+export const OUTER_MIN_CLUMP_DIST_M = 500;
 
 export interface BuildOuterLandscapeParams {
   flowAnalysis: FlowAnalysis;
@@ -125,6 +147,248 @@ function sampleEdgeByte(arr: Uint8Array, t01: number): number {
   return lerp(arr[i0], arr[i1], f - i0);
 }
 
+/**
+ * Returns true iff the tree anchor AND its entire horizontal width circle (radius = widthM * 0.5 + marginM)
+ * lie strictly outside the playable map square [-halfM, halfM] x [-halfM, halfM].
+ * Uses Chebyshev distance so rotated camera-facing billboards can never poke inside the border.
+ */
+export function isTreeStrictlyOutsideMap(
+  wx: number,
+  wz: number,
+  halfM: number,
+  widthM: number,
+  marginM = OUTER_BORDER_MARGIN_M,
+): boolean {
+  const overX = Math.max(0, Math.abs(wx) - halfM);
+  const overZ = Math.max(0, Math.abs(wz) - halfM);
+  const chebOut = Math.max(overX, overZ);
+  return chebOut >= widthM * 0.5 + marginM;
+}
+
+/**
+ * Samples outer terrain height blending smoothly from the snapped exact border ring at distOut=0
+ * into the coarse outer grid over ~40 m (matching buildOuterRingGeometry ring 0 -> ring 1).
+ */
+export function sampleOuterGroundHeight(data: OuterLandscapeData, wx: number, wz: number): number {
+  const half = data.halfM;
+  const outerHalf = half + data.extentM;
+  const span = outerHalf * 2;
+  const n = data.gridSize;
+  const fx = clamp((wx + outerHalf) / span, 0, 1) * (n - 1);
+  const fz = clamp((wz + outerHalf) / span, 0, 1) * (n - 1);
+  const x0 = Math.floor(fx);
+  const z0 = Math.floor(fz);
+  const x1 = Math.min(n - 1, x0 + 1);
+  const z1 = Math.min(n - 1, z0 + 1);
+  const tx = fx - x0;
+  const tz = fz - z0;
+  const h = data.heights;
+  const coarseH = lerp(
+    lerp(h[z0 * n + x0], h[z0 * n + x1], tx),
+    lerp(h[z1 * n + x0], h[z1 * n + x1], tx),
+    tz,
+  );
+
+  const overX = Math.max(0, Math.abs(wx) - half);
+  const overZ = Math.max(0, Math.abs(wz) - half);
+  const distOut = Math.max(overX, overZ);
+  const blendDist = Math.max(24, data.extentM * 0.005); // matches RADIAL_FRACS[1] * ext (~40 m)
+  if (distOut >= blendDist) return coarseH;
+
+  let edgeH = coarseH;
+  if (overX >= overZ) {
+    const t = clamp((wz + half) / Math.max(1, half * 2), 0, 1);
+    edgeH = sampleEdgeFloat(wx < 0 ? data.borderHeightsWest : data.borderHeightsEast, t) - 0.15;
+  } else {
+    const t = clamp((wx + half) / Math.max(1, half * 2), 0, 1);
+    edgeH = sampleEdgeFloat(wz < 0 ? data.borderHeightsNorth : data.borderHeightsSouth, t) - 0.15;
+  }
+  return lerp(edgeH, coarseH, smoothstep(0, blendDist, distOut));
+}
+
+function sampleOuterBiomeForestBilinear(
+  biomeRgba: Uint8Array,
+  gridSize: number,
+  outerSpanM: number,
+  wx: number,
+  wz: number,
+): number {
+  const half = outerSpanM * 0.5;
+  const fx = clamp((wx + half) / outerSpanM, 0, 1) * (gridSize - 1);
+  const fz = clamp((wz + half) / outerSpanM, 0, 1) * (gridSize - 1);
+  const x0 = Math.floor(fx);
+  const z0 = Math.floor(fz);
+  const x1 = Math.min(gridSize - 1, x0 + 1);
+  const z1 = Math.min(gridSize - 1, z0 + 1);
+  const tx = fx - x0;
+  const tz = fz - z0;
+  const a = biomeRgba[(z0 * gridSize + x0) * 4 + 3] / 255;
+  const b = biomeRgba[(z0 * gridSize + x1) * 4 + 3] / 255;
+  const c = biomeRgba[(z1 * gridSize + x0) * 4 + 3] / 255;
+  const d = biomeRgba[(z1 * gridSize + x1) * 4 + 3] / 255;
+  return lerp(lerp(a, b, tx), lerp(c, d, tx), tz);
+}
+
+function isOuterWaterNear(
+  waterSurface: Float32Array,
+  gridSize: number,
+  outerSpanM: number,
+  wx: number,
+  wz: number,
+): boolean {
+  const half = outerSpanM * 0.5;
+  const fx = clamp((wx + half) / outerSpanM, 0, 1) * (gridSize - 1);
+  const fz = clamp((wz + half) / outerSpanM, 0, 1) * (gridSize - 1);
+  const ix = Math.round(fx);
+  const iz = Math.round(fz);
+  return Number.isFinite(waterSurface[iz * gridSize + ix]);
+}
+
+function pickOuterSpecies(rv: number, varC: number, density: number): ForestSpeciesCode {
+  let sp: ForestSpeciesCode =
+    rv > 0.58
+      ? SPECIES_CONIFER
+      : rv > 0.30
+        ? SPECIES_BROADLEAF
+        : rv > 0.14
+          ? SPECIES_PINE
+          : SPECIES_BIRCH;
+
+  const deadChance = density > 0.62 ? 0.045 : density > 0.28 ? 0.02 : 0.006;
+  if (varC < deadChance && density > 0.18) {
+    sp = SPECIES_DEAD_TREE;
+  } else if (sp === SPECIES_BROADLEAF && varC > 0.72) {
+    sp = SPECIES_AUTUMN_BROADLEAF;
+  } else if (sp === SPECIES_CONIFER && varC > 0.88) {
+    sp = SPECIES_PINE;
+  }
+  return sp;
+}
+
+export interface OuterBillboardTree {
+  wx: number;
+  wy: number;
+  wz: number;
+  widthM: number;
+  heightM: number;
+  species: ForestSpeciesCode;
+  variantIndex: 0 | 1 | 2;
+  hueShift: number;
+  brightnessMult: number;
+}
+
+/**
+ * Generates deterministic individual outer billboard trees inside a 64 m world cell
+ * matching in-map bakedTrees.ts spacing (TREE_SPACING_M = 4.5 m), heights (decodeTreeHeightM),
+ * width ratios (speciesWidthRatio), species mix, and ID-seeded visual variation.
+ * Strictly excludes every tree whose full horizontal width would touch the playable map border.
+ */
+export function generateOuterTreeCell(
+  data: OuterLandscapeData,
+  cellX: number,
+  cellZ: number,
+  seed: number,
+): OuterBillboardTree[] {
+  const halfM = data.halfM;
+  const fringeMaxM = Math.min(OUTER_BILLBOARD_FRINGE_M, data.extentM * 0.25);
+  const cellM = TREE_CELL_M;
+  const minX = cellX * cellM;
+  const minZ = cellZ * cellM;
+  const maxX = minX + cellM;
+  const maxZ = minZ + cellM;
+
+  // Quick reject: cell wholly inside map square
+  if (minX >= -halfM && maxX <= halfM && minZ >= -halfM && maxZ <= halfM) {
+    return [];
+  }
+  // Quick reject: cell wholly beyond fringe band
+  const cellOuterHalf = halfM + fringeMaxM;
+  if (maxX < -cellOuterHalf || minX > cellOuterHalf || maxZ < -cellOuterHalf || minZ > cellOuterHalf) {
+    return [];
+  }
+
+  const outerSpanM = (halfM + data.extentM) * 2;
+  const gSize = data.gridSize;
+  const step = TREE_SPACING_M;
+  const gx0 = Math.floor(minX / step);
+  const gx1 = Math.floor(maxX / step);
+  const gz0 = Math.floor(minZ / step);
+  const gz1 = Math.floor(maxZ / step);
+
+  const out: OuterBillboardTree[] = [];
+
+  for (let gz = gz0; gz <= gz1; gz++) {
+    for (let gx = gx0; gx <= gx1; gx++) {
+      // Deterministic hash identical style to bakedTrees.ts
+      const id = (Math.imul(gx | 0, 73856093) ^ Math.imul(gz | 0, 19349663) ^ (seed | 0)) >>> 0;
+      const jx = hashId01(id, seed ^ 0x13579bdf);
+      const jz = hashId01(id, seed ^ 0x2468ace1);
+      const wx = gx * step + (0.12 + jx * 0.76) * step;
+      const wz = gz * step + (0.12 + jz * 0.76) * step;
+      if (wx < minX || wx >= maxX || wz < minZ || wz >= maxZ) continue;
+
+      const overX = Math.max(0, Math.abs(wx) - halfM);
+      const overZ = Math.max(0, Math.abs(wz) - halfM);
+      const chebOut = Math.max(overX, overZ);
+      const distOut = Math.hypot(overX, overZ);
+      // Fast pre-reject before sampling height/biome (must be at least past margin)
+      if (chebOut < OUTER_BORDER_MARGIN_M + 2.0 || distOut > fringeMaxM) continue;
+
+      if (isOuterWaterNear(data.waterSurface, gSize, outerSpanM, wx, wz)) continue;
+
+      const forestA = sampleOuterBiomeForestBilinear(data.biomeRgba, gSize, outerSpanM, wx, wz);
+      if (forestA < 0.08) continue;
+
+      // Full in-map density right across the border (0..130 m), then natural thinning toward fringeMaxM
+      const taper =
+        distOut <= 130
+          ? 1.0
+          : Math.pow(clamp(1 - (distOut - 130) / Math.max(1, fringeMaxM - 130), 0, 1), 1.35);
+      const density = clamp(forestA * taper, 0, 0.96);
+      const keepRoll = hashId01(id, seed ^ 0x9e3779b1);
+      const prob = clamp(Math.pow(density, 1.18) * 0.96, 0, 0.96);
+      if (keepRoll > prob) continue;
+
+      // Reject overly steep cliff slopes
+      const wy = sampleOuterGroundHeight(data, wx, wz);
+      const hE = sampleOuterGroundHeight(data, wx + 12, wz);
+      const hN = sampleOuterGroundHeight(data, wx, wz - 12);
+      const slope = Math.hypot(hE - wy, hN - wy) / 12;
+      if (slope > 0.61) continue; // ~31.4 deg matching bakedTrees.ts
+
+      const varA = hashId01(id, seed ^ 0x9e3779b9);
+      const varB = hashId01(id, seed ^ 0x517cc1b7);
+      const varC = hashId01(id, seed ^ 0x7f4a7c15);
+      const rv = fbm2D(wx * 0.0045, wz * 0.0045, 2, seed + 5237);
+      const standNoise = fbm2D(wx * 0.0024, wz * 0.0024, 3, seed + 5119);
+
+      const species = pickOuterSpecies(clamp(rv * 0.65 + varC * 0.35, 0, 1), varC, density);
+      const hCode = Math.round(clamp(0.56 + standNoise * 0.42, 0.30, 1.0) * 255);
+      const baseH = decodeTreeHeightM(hCode, species);
+      const heightM = clamp(baseH * (0.72 + varB * 0.56), 4.0, MAX_BAKED_TREE_HEIGHT_M);
+      const widthM = heightM * speciesWidthRatio(species) * (0.86 + varA * 0.28);
+
+      // Final strict border check using exact rotated billboard radius
+      if (!isTreeStrictlyOutsideMap(wx, wz, halfM, widthM, OUTER_BORDER_MARGIN_M)) continue;
+
+      const visual = computeTreeVisualSeed(id, seed);
+      out.push({
+        wx,
+        wy,
+        wz,
+        widthM,
+        heightM,
+        species,
+        variantIndex: visual.variantIndex,
+        hueShift: visual.hueShift,
+        brightnessMult: visual.brightnessMult,
+      });
+    }
+  }
+
+  return out;
+}
+
 function collectOuterImpostorSites(
   heights: Float32Array,
   biomeRgba: Uint8Array,
@@ -136,21 +400,16 @@ function collectOuterImpostorSites(
   seed: number,
 ): Float32Array {
   const out: number[] = [];
-  const fringeMaxM = Math.min(440, extentM * 0.25);
+  const fringeMaxM = Math.min(OUTER_CLUMP_FRINGE_MAX_M, extentM * 0.25);
   const cellM = 58;
   const outerHalf = halfM + fringeMaxM;
   const minG = Math.floor(-outerHalf / cellM);
   const maxG = Math.floor(outerHalf / cellM);
 
   const sampleRgba = (wx: number, wz: number): [number, number] => {
-    const fx = clamp((wx + outerSpanM * 0.5) / outerSpanM, 0, 1) * (gridSize - 1);
-    const fz = clamp((wz + outerSpanM * 0.5) / outerSpanM, 0, 1) * (gridSize - 1);
-    const ix = Math.round(fx);
-    const iz = Math.round(fz);
-    const idx = iz * gridSize + ix;
-    const w = waterSurface[idx];
-    const forestA = biomeRgba[idx * 4 + 3] / 255;
-    return [forestA, Number.isFinite(w) ? 1 : 0];
+    const forestA = sampleOuterBiomeForestBilinear(biomeRgba, gridSize, outerSpanM, wx, wz);
+    const isWater = isOuterWaterNear(waterSurface, gridSize, outerSpanM, wx, wz) ? 1 : 0;
+    return [forestA, isWater];
   };
 
   for (let gz = minG; gz <= maxG; gz++) {
@@ -160,7 +419,6 @@ function collectOuterImpostorSites(
       const wx = (gx + 0.15 + jx * 0.7) * cellM;
       const wz = (gz + 0.15 + jz * 0.7) * cellM;
 
-      // Strictly outside the playable map border
       const overX = Math.max(0, Math.abs(wx) - halfM);
       const overZ = Math.max(0, Math.abs(wz) - halfM);
       const distOut = Math.hypot(overX, overZ);
@@ -169,8 +427,8 @@ function collectOuterImpostorSites(
       const [forestA, isWater] = sampleRgba(wx, wz);
       if (isWater > 0.5 || forestA < 0.24) continue;
 
-      const falloff = Math.pow(1 - distOut / fringeMaxM, 1.65);
-      const prob = clamp(forestA * falloff * 0.92, 0, 0.85);
+      const falloff = Math.pow(1 - distOut / fringeMaxM, 1.45);
+      const prob = clamp(forestA * falloff * 0.94, 0, 0.88);
       if (hash2D(gx, gz, seed + 53) > prob) continue;
 
       // Reject overly steep slopes
@@ -178,12 +436,11 @@ function collectOuterImpostorSites(
       const hE = sampleHeightfieldWorld(heights, gridSize, outerSpanM, wx + 40, wz);
       const hN = sampleHeightfieldWorld(heights, gridSize, outerSpanM, wx, wz - 40);
       const slope = Math.hypot(hE - h, hN - h) / 40;
-      if (slope > 0.72) continue;
+      if (slope > 0.65) continue;
 
       const rv = hash2D(gx, gz, seed + 79);
       const sizeR = hash2D(gx, gz, seed + 97);
-      const heightM = 17 + sizeR * 18;
-      const widthM = 20 + sizeR * 18;
+      const sizeA = hash2D(gx, gz, seed + 113);
       const species =
         rv > 0.62
           ? SPECIES_CONIFER
@@ -192,6 +449,14 @@ function collectOuterImpostorSites(
             : rv > 0.18
               ? SPECIES_PINE
               : SPECIES_BIRCH;
+
+      // Match in-map tree heights (decodeTreeHeightM) and 16 m Tier-3 block impostor widths
+      const hCode = Math.round(clamp(0.45 + sizeR * 0.48, 0.25, 0.98) * 255);
+      const heightM = clamp(decodeTreeHeightM(hCode, species) * (0.85 + sizeA * 0.25), 10, 30);
+      const widthM = clamp(heightM * speciesWidthRatio(species) * (1.05 + sizeA * 0.35), 9, 22);
+
+      // Strictly outside playable map including full rotated billboard width
+      if (!isTreeStrictlyOutsideMap(wx, wz, halfM, widthM, OUTER_BORDER_MARGIN_M)) continue;
 
       out.push(wx, h, wz, widthM, heightM, species);
       if (out.length >= OUTER_MAX_IMPOSTORS * 6) {
@@ -510,7 +775,6 @@ export function buildOuterLandscape(p: BuildOuterLandscapeParams): OuterLandscap
   // 3. Build PS1 palette biomeRgba texture (RGB = colour, A = forest patch density for bumpy dark patches & impostors)
   const biomeRgba = new Uint8Array(gSize * gSize * 4);
   const edgeColScratch: [number, number, number] = [0, 0, 0];
-  const snowAlt = treeLineM + 180;
 
   for (let gz = 0; gz < gSize; gz++) {
     const wz = -outerHalfM + (gz / (gSize - 1)) * outerSpanM;
@@ -520,15 +784,18 @@ export function buildOuterLandscape(p: BuildOuterLandscapeParams): OuterLandscap
       const o = idx * 4;
       const h = outerHeights[idx];
 
-      // Local slope estimate
+      // Local slope & 3x3 Laplacian curvature (convex ridge > 0, concave gully < 0)
       const hL = outerHeights[gz * gSize + Math.max(0, gx - 1)];
       const hR = outerHeights[gz * gSize + Math.min(gSize - 1, gx + 1)];
       const hU = outerHeights[Math.max(0, gz - 1) * gSize + gx];
       const hD = outerHeights[Math.min(gSize - 1, gz + 1) * gSize + gx];
       const slope = Math.hypot((hR - hL) / (2 * cellM), (hD - hU) / (2 * cellM));
+      const lap = (hL + hR + hU + hD) * 0.25 - h;
+      const ridgeCurv = clamp((-lap / Math.max(12, cellM)) * 7.5, -1, 1);
 
       const fPatch = fbm2D(wx * 0.0014, wz * 0.0014, 3, seed + 313);
       const detailN = fbm2D(wx * 0.0075, wz * 0.0075, 2, seed + 601);
+      const streakN = fbm2D(wx * 0.0042 + h * 0.003, wz * 0.0042 - h * 0.002, 2, seed + 709);
       const isWater = Number.isFinite(outerWater[idx]);
 
       let r: number;
@@ -541,33 +808,68 @@ export function buildOuterLandscape(p: BuildOuterLandscapeParams): OuterLandscap
         g = 74;
         b = 88;
         forestA = 0;
-      } else if (h > snowAlt && slope < 0.55) {
-        const sT = smoothstep(snowAlt, snowAlt + 260, h);
-        r = lerp(98, 182, sT);
-        g = lerp(96, 188, sT);
-        b = lerp(88, 192, sT);
-      } else if (slope > 0.48 || h > treeLineM + 60) {
-        const rockTone = 0.85 + detailN * 0.30;
-        r = 96 * rockTone;
-        g = 92 * rockTone;
-        b = 82 * rockTone;
       } else {
-        const altFade = 1 - smoothstep(treeLineM * 0.62, treeLineM * 1.02, h);
-        const fScore = fPatch * altFade;
-        const meadowT = 0.88 + detailN * 0.24;
-        const mr = 86 * meadowT;
-        const mg = 104 * meadowT;
-        const mb = 56 * meadowT;
+        const localTl = computeLocalTreeLineM(wx, wz, treeLineM, seed);
+        const krummholzN = sampleKrummholzPatchNoise(wx, wz, seed);
+        const zones = computeAlpineZoneWeights(h, localTl, krummholzN);
+        const alpineW = clamp(Math.max(zones.subalpine, zones.alpine), 0, 1);
 
-        const fr = 48 + detailN * 18;
-        const fg = 66 + detailN * 20;
-        const fb = 34 + detailN * 12;
+        if (alpineW > 0.02) {
+          // Lower-altitude base blended cleanly into Carpathian alpine ridges (NO snow)
+          const altFade = 1 - smoothstep(localTl * 0.68, localTl * 0.99, h);
+          const fScore = fPatch * altFade;
+          const meadowT = 0.88 + detailN * 0.24;
+          const mr = 86 * meadowT;
+          const mg = 104 * meadowT;
+          const mb = 56 * meadowT;
+          const fr = 48 + detailN * 18;
+          const fg = 66 + detailN * 20;
+          const fb = 34 + detailN * 12;
+          const fMix = smoothstep(0.36, 0.60, fScore);
+          const baseR = lerp(mr, fr, fMix);
+          const baseG = lerp(mg, fg, fMix);
+          const baseB = lerp(mb, fb, fMix);
+          const baseForA = Math.round(clamp(fMix, 0, 1) * 255);
 
-        const fMix = smoothstep(0.36, 0.60, fScore);
-        r = lerp(mr, fr, fMix);
-        g = lerp(mg, fg, fMix);
-        b = lerp(mb, fb, fMix);
-        forestA = Math.round(clamp(fMix, 0, 1) * 255);
+          const [ar, ag, ab, aForA] = computeCarpathianAlpineRgb({
+            slope,
+            ridgeCurv,
+            subalpineWeight: zones.subalpine,
+            alpineWeight: zones.alpine,
+            patchNoise01: krummholzN * 0.58 + fPatch * 0.42,
+            detailNoise01: detailN,
+            streakNoise01: streakN,
+          });
+          r = lerp(baseR, ar, alpineW);
+          g = lerp(baseG, ag, alpineW);
+          b = lerp(baseB, ab, alpineW);
+          forestA = Math.round(lerp(baseForA, aForA, alpineW));
+        } else if (slope > 0.62) {
+          // Genuinely steep lowland cliffs only
+          const rockTone = 0.82 + detailN * 0.34;
+          const warmRock = clamp((streakN - 0.3) * 2.0, 0, 1);
+          r = lerp(88, 108, warmRock) * rockTone;
+          g = lerp(86, 98, warmRock) * rockTone;
+          b = lerp(82, 86, warmRock) * rockTone;
+          forestA = 0;
+        } else {
+          const altFade = 1 - smoothstep(localTl * 0.68, localTl * 0.99, h);
+          const fScore = fPatch * altFade;
+          const meadowT = 0.88 + detailN * 0.24;
+          const mr = 86 * meadowT;
+          const mg = 104 * meadowT;
+          const mb = 56 * meadowT;
+
+          const fr = 48 + detailN * 18;
+          const fg = 66 + detailN * 20;
+          const fb = 34 + detailN * 12;
+
+          const fMix = smoothstep(0.36, 0.60, fScore);
+          r = lerp(mr, fr, fMix);
+          g = lerp(mg, fg, fMix);
+          b = lerp(mb, fb, fMix);
+          forestA = Math.round(clamp(fMix, 0, 1) * 255);
+        }
       }
 
       // Blend seamlessly into the nearest inner edge colour & forest density across 0..480 m

@@ -16,6 +16,7 @@ import { PostProcessPass } from './style/postProcess';
 import { createPsxSharedUniforms } from './style/psxShaderChunks';
 import { LowResTarget } from './style/renderTarget';
 import { createTexturePack } from './textures/pack';
+import { computeMapTreeSeed } from './terrain/bakedTrees';
 import { HeightSampler } from './terrain/heightSampler';
 import { HeightfieldWorld } from './terrain/heightfieldWorld';
 import { OuterLandscapeRenderer } from './terrain/outerLandscapeRenderer';
@@ -36,6 +37,7 @@ import {
   type GameOptions,
 } from './storage/optionsStore';
 import { LightPool } from './world/lightPool';
+import { computeLocalTreeLineM } from './world/alpineZones';
 import { computeBiomeSeed, estimateTreeLineM, FOREST_TYPE_NONE, type ForestTypeCode } from './world/biomeEcology';
 import {
   BIOME_TELEPORT_OPTIONS,
@@ -477,7 +479,8 @@ const biomePanel = new BiomeTeleportPanel(hudRoot, {
       controls.yaw = Math.atan2(-(target.lookX - target.x), -(target.lookZ - target.z));
       controls.pitch = 0.04;
     }
-    world.bakedTrees.warmAround(player.x, player.z, 650);
+    world.bakedTrees.warmAround(player.x, player.z);
+    outerLandscape.warmAround(player.x, player.z);
     const distTag =
       target.distanceM < 1000 ? `${Math.round(target.distanceM)}m` : `${(target.distanceM / 1000).toFixed(1)}km`;
     biomePanel.setStatus(`Teleported to ${target.label} (${distTag})`);
@@ -514,6 +517,10 @@ function applyOptions(opts: GameOptions, meta?: OptionsChangeMeta): void {
   sharedUniforms.uForestMidRadiusM.value = userOptions.forest.billboardDistM;
   world.bakedTrees.setTierDistances(
     userOptions.forest.fullTreeDistM,
+    userOptions.forest.billboardDistM,
+    userOptions.forest.farForestDistM,
+  );
+  outerLandscape.setTierDistances(
     userOptions.forest.billboardDistM,
     userOptions.forest.farForestDistM,
   );
@@ -748,7 +755,11 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
 
   const forestField = heightfieldWorld.loadMap(data, CONFIG);
   heightfieldWorld.setVisible(true);
-  outerLandscape.load(data.outerLandscape);
+  outerLandscape.load(data.outerLandscape, computeMapTreeSeed(data.params.lat, data.params.lon));
+  outerLandscape.setTierDistances(
+    userOptions.forest.billboardDistM,
+    userOptions.forest.farForestDistM,
+  );
   outerLandscape.setVisible(userOptions.graphics.outsideLandscape);
   worldBorder.build(data, BORDER_PAD_M);
   world.setWaterSampleProvider(() => heightfieldWorld.getWaterSamples());
@@ -784,7 +795,8 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
     const slope = computeTerrainSlopeDeg(wx, wz);
     out.slopeDeg = slope;
     const elev = sampler.heightAt(wx, wz) ?? data.minElev;
-    out.altRatio = clamp((elev - data.minElev) / Math.max(100, treeLineM - data.minElev), 0, 1.5);
+    const localTl = computeLocalTreeLineM(wx, wz, treeLineM, mapSeed);
+    out.altRatio = clamp(elev / Math.max(80, localTl), 0, 1.5);
     const waterWet = wDist < 42 ? clamp(1 - wDist / 42, 0, 1) * 0.55 : 0;
     const slopeDry = clamp((slope - 14) / 36, 0, 0.35);
     out.moisture = clamp(0.42 + waterWet - slopeDry, 0, 1);
@@ -865,7 +877,8 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
     world.clock.setTime(userOptions.picture.timeHour);
   }
 
-  world.bakedTrees.warmAround(player.x, player.z, 650);
+  world.bakedTrees.warmAround(player.x, player.z);
+  outerLandscape.warmAround(player.x, player.z);
   // Loaded maps start clean; unsaved newly generated maps prompt before leaving
   savedSnapshot = meta ? captureSnapshot() : null;
 
@@ -974,7 +987,7 @@ function renderWorldFrame(dtSim: number): void {
   sharedUniforms.uBaseElevation.value = heightfieldWorld.loadedMap?.minElev ?? 0;
   sharedUniforms.uForestMidRadiusM.value = userOptions.forest.billboardDistM;
 
-  const wf = world.updateFrame(dtSim, elapsed, camera, _playerVec, origin, true, userOptions.picture.morningMist);
+  const wf = world.updateFrame(dtSim, elapsed, camera, _playerVec, origin, true);
   const pal = wf.palette;
   heightfieldWorld.setWaterLighting(pal.horizon, wf.celestial.nightFactor);
   const fogScale = Math.max(0.25, CONFIG.FOG_DENSITY);
@@ -1066,8 +1079,8 @@ function renderWorldFrame(dtSim: number): void {
   sharedUniforms.uFogColor.value.copy(fog.color);
   sharedUniforms.uFogStart.value = fog.near;
   sharedUniforms.uFogEnd.value = fog.far;
-  heightfieldWorld.setBorderFogColor(fog.color);
-  outerLandscape.update(dtSim);
+  outerLandscape.setLightingState(world.sky.getSunDirection(), wf.celestial.nightFactor);
+  outerLandscape.update(dtSim, camera, _playerVec);
   worldBorder.update(_playerVec, elapsed);
 
   sharedUniforms.uCloudShadowOffset.value.copy(world.sky.getCloudShadowOffset());

@@ -108,7 +108,6 @@ export class HeightfieldWorld {
   private tintTex: THREE.DataTexture | null = null;
   private ecoTex: THREE.DataTexture | null = null;
   private litterTex: THREE.DataTexture | null = null;
-  private borderMat: THREE.MeshBasicMaterial | null = null;
   private terrainMat: THREE.MeshLambertMaterial | null = null;
   private waterMat: THREE.MeshLambertMaterial | null = null;
   private readonly waterSkyColor = { value: new THREE.Color(0x94b2ca) };
@@ -721,17 +720,17 @@ export class HeightfieldWorld {
   }
 
   private buildBorderWalls(data: GeneratedMapData): void {
-    const skirtMat = new THREE.MeshBasicMaterial({
-      color: this.shared.uFogColor.value.clone(),
+    const skirtMat = new THREE.MeshLambertMaterial({
+      color: 0x3b3d33,
       side: THREE.DoubleSide,
+      fog: true,
     });
-    this.borderMat = skirtMat;
     const h = 140;
     const half = data.halfM;
     const addSide = (w: number, x: number, z: number, ry: number) => {
       const g = new THREE.PlaneGeometry(w, h);
       const m = new THREE.Mesh(g, skirtMat);
-      m.position.set(x, data.minElev - h * 0.5 + 2, z);
+      m.position.set(x, data.minElev - h * 0.5 - 0.5, z);
       m.rotation.y = ry;
       this.borderGroup.add(m);
     };
@@ -739,13 +738,6 @@ export class HeightfieldWorld {
     addSide(data.sizeM, 0, half, Math.PI);
     addSide(data.sizeM, -half, 0, Math.PI * 0.5);
     addSide(data.sizeM, half, 0, -Math.PI * 0.5);
-  }
-
-  /** Keeps the outer map border skirt tinted to the live horizon fog colour so no dark edge shows. */
-  setBorderFogColor(color: THREE.Color): void {
-    if (this.borderMat) {
-      this.borderMat.color.copy(color);
-    }
   }
 
   private buildForestFieldFromBiomeMask(data: GeneratedMapData, treeLineM: number): ForestField {
@@ -1183,7 +1175,6 @@ export class HeightfieldWorld {
     this.ecoTex = null;
     this.litterTex?.dispose();
     this.litterTex = null;
-    this.borderMat = null;
     this.map = null;
     this.forestField = null;
     this.totalTris = 0;
