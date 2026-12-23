@@ -103,7 +103,7 @@ export class WorldManager {
     data: BakedTreeData | null,
     removedTreeIds: ReadonlyArray<number> = [],
     mapHalfM = 3500,
-    viewDistanceM = 3400,
+    viewDistanceM = 6600,
   ): void {
     this.bakedTrees.setBakedMap(data, removedTreeIds, mapHalfM, viewDistanceM);
     this.vegetation.setUndergrowthOnly(data !== null);

@@ -413,12 +413,12 @@ export class OptionsPanel {
         }),
         this.makeSliderRow('Billboard Distance', 200, 900, 10, f.billboardDistM, (v) => `${Math.round(v)} m`, (v) => {
           f.billboardDistM = Math.max(f.fullTreeDistM + 60, v);
-          if (f.farForestDistM < f.billboardDistM + 150) f.farForestDistM = Math.min(5000, f.billboardDistM + 150);
+          if (f.farForestDistM < f.billboardDistM + 150) f.farForestDistM = Math.min(8000, f.billboardDistM + 150);
           f.quality = 'custom';
           this.draft.preset = 'custom';
           this.emitLive();
         }),
-        this.makeSliderRow('Far Forest Distance', 800, 5000, 50, f.farForestDistM, (v) => `${Math.round(v)} m`, (v) => {
+        this.makeSliderRow('Far Forest Distance', 800, 8000, 50, f.farForestDistM, (v) => `${Math.round(v)} m`, (v) => {
           f.farForestDistM = Math.max(f.billboardDistM + 150, v);
           f.quality = 'custom';
           this.draft.preset = 'custom';
@@ -438,7 +438,7 @@ export class OptionsPanel {
     if (this.activeTab === 'graphics') {
       const g = this.draft.graphics;
       this.bodyEl.append(
-        this.makeSliderRow('View Distance', 800, 5000, 100, g.viewDistanceM, (v) => `${Math.round(v)} m`, (v) => {
+        this.makeSliderRow('View Distance', 800, 8000, 100, g.viewDistanceM, (v) => `${Math.round(v)} m`, (v) => {
           g.viewDistanceM = v;
           this.draft.preset = 'custom';
           this.emitLive();
@@ -461,6 +461,15 @@ export class OptionsPanel {
             this.emitLive();
           },
           'Minimal frame-rate readout during play (off by default).',
+        ),
+        this.makeToggleRow(
+          'Outside landscape',
+          g.outsideLandscape,
+          (on) => {
+            g.outsideLandscape = on;
+            this.emitLive();
+          },
+          'Low-poly distant hills, rivers, and horizon trees beyond the border.',
         ),
       );
       return;

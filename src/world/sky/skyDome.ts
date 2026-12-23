@@ -124,14 +124,14 @@ export class SkyDome {
       depthWrite: false,
       fog: false,
     });
-    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(9800, 20, 12), this.mat);
+    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(24000, 20, 12), this.mat);
     this.mesh.renderOrder = -12;
   }
 
   update(pal: DayKeyframeConfig, cel: CelestialState): void {
     this.mat.uniforms.uZenith.value.setHex(pal.zenith);
     this.mat.uniforms.uHorizon.value.setHex(pal.horizon);
-    this.mat.uniforms.uFog.value.setHex(pal.fog);
+    this.mat.uniforms.uFog.value.setHex(pal.horizon);
     this.mat.uniforms.uSunColor.value.setHex(pal.lightColor);
     this.mat.uniforms.uSunDir.value.set(cel.sunDir.x, cel.sunDir.y, cel.sunDir.z);
     this.mat.uniforms.uMoonDir.value.set(cel.moonDir.x, cel.moonDir.y, cel.moonDir.z);

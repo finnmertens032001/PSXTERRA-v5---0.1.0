@@ -12,9 +12,13 @@ import {
 } from '../terrain/mapTypes';
 import {
   classifyForestType,
+  computeBiomeScaleFactor,
   computeEdgeDensityFactor,
   computeForestEdgeDistanceM,
+  computeForestEdgeProfile,
+  computeForestTypeWeights,
   computeMapEcology,
+  computeVariableEdgeWidthM,
   estimateTemperatureAndMoisture,
   estimateTreeLineM,
   findSafeSpawn,
@@ -24,8 +28,13 @@ import {
   FOREST_TYPE_NONE,
   FOREST_TYPE_PINE_HEATH,
   FOREST_TYPE_RIPARIAN,
+  FOREST_WEIGHT_COUNT,
   getBiomeViewColor,
+  pickWeightedForestType,
+  removeSmallBiomePatches,
+  warpBiomeMaskBorders,
 } from '../world/biomeEcology';
+import { buildForestFieldFromBiomeMaskPure } from '../terrain/bakedForestBuilder';
 import {
   generateCellInstances,
   SPECIES_BROADLEAF,
@@ -342,5 +351,164 @@ describe('extended forest undergrowth & deadwood generation', () => {
     expect(shouldPlaceOnTerrainSlope(sampler, 219.2, 160, lipH, false)).toBe(false);
     const backH = sampler.heightAt(200, 160)!;
     expect(shouldPlaceOnTerrainSlope(sampler, 200, 160, backH, false)).toBe(true);
+  });
+});
+
+describe('biome polish: soft edges, warping, merging, weights & scaling', () => {
+  it('scales biome sizes down sensibly on 1-2 km maps and keeps full scale at >=3.6 km', () => {
+    const s1k = computeBiomeScaleFactor(1000);
+    const s2k = computeBiomeScaleFactor(2000);
+    const s4k = computeBiomeScaleFactor(4000);
+    const s7k = computeBiomeScaleFactor(7000);
+    expect(s1k).toBeGreaterThanOrEqual(0.36);
+    expect(s1k).toBeLessThan(s2k);
+    expect(s2k).toBeLessThan(s4k);
+    expect(s4k).toBe(1.0);
+    expect(s7k).toBe(1.0);
+  });
+
+  it('varies edge transition width across 60-180 m along the border', () => {
+    let minW = Infinity;
+    let maxW = -Infinity;
+    for (let z = -2000; z <= 2000; z += 400) {
+      for (let x = -2000; x <= 2000; x += 400) {
+        const w = computeVariableEdgeWidthM(x, z, 1.0, 4109);
+        expect(w).toBeGreaterThanOrEqual(60);
+        expect(w).toBeLessThanOrEqual(180);
+        if (w < minW) minW = w;
+        if (w > maxW) maxW = w;
+      }
+    }
+    expect(maxW - minW).toBeGreaterThan(25);
+  });
+
+  it('fades both density and height from mature core through saplings/shrubs to lone trees', () => {
+    const w = 120;
+    const core = computeForestEdgeProfile(140, w, 0.5, 1.0);
+    const mid = computeForestEdgeProfile(60, w, 0.5, 1.0);
+    const edge = computeForestEdgeProfile(5, w, 0.5, 1.0);
+    const apronSapling = computeForestEdgeProfile(-18, w, 0.5, 1.0);
+    const farMeadow = computeForestEdgeProfile(-200, w, 0.3, 1.0);
+    const farCopse = computeForestEdgeProfile(-200, w, 0.9, 1.0);
+
+    expect(core.densityFactor).toBe(1.0);
+    expect(core.heightFactor).toBe(1.0);
+    expect(core.isApron).toBe(false);
+
+    expect(mid.densityFactor).toBeLessThan(core.densityFactor);
+    expect(mid.heightFactor).toBeLessThan(core.heightFactor);
+    expect(edge.densityFactor).toBeLessThan(mid.densityFactor);
+    expect(edge.heightFactor).toBeLessThan(mid.heightFactor);
+    expect(edge.shrubFactor).toBeGreaterThan(core.shrubFactor);
+
+    expect(apronSapling.isApron).toBe(true);
+    expect(apronSapling.heightFactor).toBeLessThan(0.35);
+    expect(apronSapling.shrubFactor).toBeGreaterThan(0.45);
+    expect(farMeadow.densityFactor).toBe(0);
+    expect(farCopse.densityFactor).toBeGreaterThan(0.05);
+  });
+
+  it('merges tiny patches into neighbors while preserving protected riverbank strips', () => {
+    const n = 32;
+    const cellM = 20;
+    const mask = new Uint8Array(n * n).fill(BIOME_GRASS);
+    const prot = new Uint8Array(n * n);
+    // Small isolated forest speck (3x3 = 9 cells = 3600 m2 < 17671 m2)
+    for (let z = 4; z < 7; z++) {
+      for (let x = 4; x < 7; x++) mask[z * n + x] = BIOME_FOREST;
+    }
+    // Protected narrow riverbank forest strip (1x12)
+    for (let z = 14; z < 26; z++) {
+      const idx = z * n + 20;
+      mask[idx] = BIOME_FOREST;
+      prot[idx] = 1;
+    }
+    const merged = removeSmallBiomePatches(mask, n, cellM, Math.PI * 75 * 75, prot);
+    expect(merged[5 * n + 5]).toBe(BIOME_GRASS);
+    expect(merged[18 * n + 20]).toBe(BIOME_FOREST);
+  });
+
+  it('warps land biome borders without moving water or protected pixels', () => {
+    const n = 48;
+    const mask = new Uint8Array(n * n).fill(BIOME_GRASS);
+    const prot = new Uint8Array(n * n);
+    for (let z = 0; z < n; z++) {
+      for (let x = 24; x < n; x++) mask[z * n + x] = BIOME_FOREST;
+      mask[z * n + 8] = BIOME_WATER;
+      prot[z * n + 9] = 1;
+      mask[z * n + 9] = BIOME_FOREST;
+    }
+    const warped = warpBiomeMaskBorders(mask, n, 2400, 1.0, 12345, prot);
+    let borderChanges = 0;
+    for (let z = 0; z < n; z++) {
+      expect(warped[z * n + 8]).toBe(BIOME_WATER);
+      expect(warped[z * n + 9]).toBe(BIOME_FOREST);
+      if (warped[z * n + 24] !== mask[z * n + 24]) borderChanges++;
+    }
+    expect(borderChanges).toBeGreaterThan(0);
+  });
+
+  it('blends 6-channel forest type weights smoothly and samples weighted species deterministically', () => {
+    const w = computeForestTypeWeights({
+      tempNorm: 0.54,
+      moistureNorm: 0.50,
+      altRatio: 0.35,
+      noise: 0.52,
+    });
+    expect(w.length).toBe(FOREST_WEIGHT_COUNT);
+    const sum = Array.from(w).reduce((a, b) => a + b, 0);
+    expect(sum).toBeCloseTo(1, 4);
+    const nonZero = Array.from(w).filter((v) => v > 0.05).length;
+    expect(nonZero).toBeGreaterThanOrEqual(2);
+
+    const picks = new Set<number>();
+    for (let i = 0; i < 10; i++) picks.add(pickWeightedForestType(w, i / 10));
+    expect(picks.size).toBeGreaterThanOrEqual(2);
+  });
+
+  it('feeds shared MapEcologySnapshot directly into ForestField with matching heightFactor and weights', () => {
+    const g = 48;
+    const heights = new Float32Array(g * g).fill(220);
+    const biomeMask = new Uint8Array(g * g).fill(BIOME_GRASS);
+    const bankMask = new Uint8Array(g * g).fill(BANK_NONE);
+    const bankWeight = new Uint8Array(g * g).fill(0);
+    for (let z = 10; z < 38; z++) {
+      for (let x = 10; x < 38; x++) biomeMask[z * g + x] = BIOME_FOREST;
+    }
+
+    const eco = computeMapEcology({
+      heights,
+      gridSize: g,
+      sizeM: 2400,
+      biomeMask,
+      bankMask,
+      bankWeight,
+      lat: 47.0,
+      lon: 11.5,
+      treeLineM: 1900,
+      outSize: 48,
+    });
+    const field = buildForestFieldFromBiomeMaskPure({
+      biomeMask,
+      bankMask,
+      bankWeight,
+      heights,
+      activeWaterSurface: new Float32Array(g * g).fill(NaN),
+      waterSdfSize: 0,
+      gridSize: g,
+      halfM: 1200,
+      spacingM: 2400 / (g - 1),
+      sizeM: 2400,
+      lat: 47.0,
+      lon: 11.5,
+      treeLineM: 1900,
+      ecology: eco,
+    });
+    expect(field.heightFactor).toBeDefined();
+    expect(field.typeWeights).toBeDefined();
+    expect(field.heightFactor!.length).toBe(field.size * field.size);
+    expect(field.typeWeights!.length).toBe(field.size * field.size * FOREST_WEIGHT_COUNT);
+    const midF = Math.floor(field.size / 2);
+    expect(field.forestType![midF * field.size + midF]).toBe(eco.forestTypes[24 * 48 + 24]);
   });
 });

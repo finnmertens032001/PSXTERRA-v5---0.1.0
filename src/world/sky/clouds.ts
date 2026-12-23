@@ -243,7 +243,7 @@ export class CloudLayers {
     cu.uSunStep.value.set(sunDx, sunDz);
     cu.uLitColor.value.copy(lit);
     cu.uShadowColor.value.copy(shadow);
-    cu.uFogColor.value.setHex(pal.fog);
+    cu.uFogColor.value.setHex(pal.horizon);
 
     const ci = this.cirrusMat.uniforms;
     ci.uOffset.value.set(
@@ -256,7 +256,7 @@ export class CloudLayers {
     ci.uSunStep.value.set(sunDx * 0.7, sunDz * 0.7);
     ci.uLitColor.value.copy(lit).lerp(new THREE.Color(pal.horizon), 0.25);
     ci.uShadowColor.value.copy(shadow);
-    ci.uFogColor.value.setHex(pal.fog);
+    ci.uFogColor.value.setHex(pal.horizon);
   }
 
   dispose(): void {

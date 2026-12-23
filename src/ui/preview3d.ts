@@ -23,7 +23,10 @@ import {
   type MapPreviewData,
 } from '../terrain/mapTypes';
 import {
+  computeBlendedForestViewRgb,
   computeMapEcology,
+  FOREST_TYPE_SUNNY_GLADE,
+  FOREST_WEIGHT_COUNT,
   getBiomeViewColor,
   type ForestTypeCode,
 } from '../world/biomeEcology';
@@ -256,22 +259,26 @@ export class Preview3D {
     const total = preview.gridSize * preview.gridSize;
     const waterCol = BIOME_FLAT_COLORS[BIOME_WATER];
 
-    const eco = this.viewMode === 'biome'
-      ? computeMapEcology({
-          heights: preview.heights,
-          gridSize: preview.gridSize,
-          sizeM: preview.sizeM,
-          biomeMask: preview.biomeMask,
-          bankMask: preview.bankMask,
-          bankWeight: new Uint8Array(preview.bankWeight.length).map((_, i) => Math.round(clamp(preview.bankWeight[i], 0, 1) * 255)),
-          activeWaterSurface: preview.waterSurface,
-          lat: this.biomeLat,
-          treeLineM: this.biomeTreeLineM,
-          outSize: Math.min(128, preview.gridSize),
-        })
-      : null;
+    const eco =
+      this.viewMode === 'biome'
+        ? (preview.ecology ??
+            computeMapEcology({
+              heights: preview.heights,
+              gridSize: preview.gridSize,
+              sizeM: preview.sizeM,
+              biomeMask: preview.biomeMask,
+              bankMask: preview.bankMask,
+              bankWeight: new Uint8Array(preview.bankWeight.length).map((_, i) => Math.round(clamp(preview.bankWeight[i], 0, 1) * 255)),
+              activeWaterSurface: preview.waterSurface,
+              lat: this.biomeLat,
+              treeLineM: this.biomeTreeLineM,
+              outSize: Math.min(128, preview.gridSize),
+              sunnyGlades: preview.sunnyGlades,
+            }))
+        : null;
 
     const gSize = preview.gridSize;
+    const weights = new Float32Array(FOREST_WEIGHT_COUNT);
     for (let i = 0; i < total; i++) {
       const h = preview.heights[i];
       const wSurf = preview.waterSurface[i];
@@ -287,14 +294,38 @@ export class Preview3D {
         const ex = Math.min(eco.size - 1, Math.round((ix / Math.max(1, gSize - 1)) * (eco.size - 1)));
         const ez = Math.min(eco.size - 1, Math.round((iz / Math.max(1, gSize - 1)) * (eco.size - 1)));
         const ei = ez * eco.size + ex;
-        const rgb = getBiomeViewColor(
-          preview.biomeMask[i] as BiomeCode,
-          preview.bankMask[i] as BankCode,
-          preview.bankWeight[i],
-          eco.forestTypes[ei] as ForestTypeCode,
-          eco.edgeFactor[ei] / 255,
-          !Number.isNaN(wSurf),
-        );
+        const bCode = eco.warpedBiomeMask[ei] as BiomeCode;
+        const fType = eco.forestTypes[ei] as ForestTypeCode;
+        const edgeF = eco.edgeFactor[ei] / 255;
+        const isWater = !Number.isNaN(wSurf);
+        const bw = preview.bankWeight[i];
+
+        let rgb: readonly [number, number, number];
+        if (bCode === 1 && !isWater && bw <= 0.42 && fType !== FOREST_TYPE_SUNNY_GLADE) {
+          const wOff = ei * FOREST_WEIGHT_COUNT;
+          for (let k = 0; k < FOREST_WEIGHT_COUNT; k++) weights[k] = eco.typeWeights[wOff + k] / 255;
+          rgb = computeBlendedForestViewRgb(weights, edgeF);
+        } else {
+          rgb = getBiomeViewColor(
+            bCode,
+            preview.bankMask[i] as BankCode,
+            bw,
+            fType,
+            edgeF,
+            isWater,
+          );
+          if (!isWater && bw <= 0.42 && bCode === 2 && edgeF > 0.015 && fType !== FOREST_TYPE_SUNNY_GLADE) {
+            const wOff = ei * FOREST_WEIGHT_COUNT;
+            for (let k = 0; k < FOREST_WEIGHT_COUNT; k++) weights[k] = eco.typeWeights[wOff + k] / 255;
+            const frgb = computeBlendedForestViewRgb(weights, edgeF * 0.45);
+            const blend = clamp(edgeF * 1.65, 0, 0.58);
+            rgb = [
+              Math.round(rgb[0] + (frgb[0] - rgb[0]) * blend),
+              Math.round(rgb[1] + (frgb[1] - rgb[1]) * blend),
+              Math.round(rgb[2] + (frgb[2] - rgb[2]) * blend),
+            ];
+          }
+        }
         r = rgb[0];
         g = rgb[1];
         b = rgb[2];

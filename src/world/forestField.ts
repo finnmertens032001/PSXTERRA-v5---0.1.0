@@ -16,6 +16,7 @@ import {
   estimateTemperatureAndMoisture,
   FOREST_TYPE_NONE,
   FOREST_TYPE_SUNNY_GLADE,
+  FOREST_WEIGHT_COUNT,
   type ForestTypeCode,
 } from './biomeEcology';
 
@@ -47,7 +48,13 @@ export type GroundFloraKind =
   | 'fern'
   | 'grass'
   | 'tallGrass'
+  | 'dryTuft'
   | 'wildflower'
+  | 'wildflowerCool'
+  | 'stone'
+  | 'reed'
+  | 'sedge'
+  | 'sapling'
   | 'mushroom'
   | 'fallenLog';
 
@@ -64,6 +71,10 @@ export interface ForestField {
   shrubDensity: Uint8Array;
   /** Optional FOREST_TYPE_* classification per cell */
   forestType?: Uint8Array;
+  /** Optional 0..255 edge-to-core tree height/age multiplier (young saplings at edge -> 1.0 mature core) */
+  heightFactor?: Uint8Array;
+  /** Optional 6-channel normalized forest-type weights per cell (0..255): [boreal, pineHeath, mixed, broadleaf, alpine, riparian] */
+  typeWeights?: Uint8Array;
   /** Average forest coverage 0..1 */
   coverage: number;
 }
@@ -85,8 +96,24 @@ export interface ForestSample {
   heightM: number;
   shrubDensity: number; // 0..1
   forestType?: ForestTypeCode;
-  /** Approximate distance to water in meters (used to allow riparian willows closer to banks) */
+  /** 0..1 edge-to-core height/age multiplier (1.0 when not provided) */
+  heightFactor?: number;
+  /** Optional 6-channel normalized forest-type weights [boreal, pineHeath, mixed, broadleaf, alpine, riparian] */
+  typeWeights?: ArrayLike<number>;
+  /** Approximate distance to water in meters (used to allow riparian willows/reeds closer to banks) */
   waterDistM?: number;
+  /** Optional biome code (0=water, 1=forest, 2=grass, 3=rock, 4=soil, 5=sand) */
+  biomeCode?: number;
+  /** Optional bank code (0=none, 1=gravel, 2=sand, 3=mud, 4=rock, 5=reeds) */
+  bankCode?: number;
+  /** Optional 0..1 bank blend weight */
+  bankWeight?: number;
+  /** Optional 0..1 estimated moisture level */
+  moisture?: number;
+  /** Optional elev / treeLineM ratio */
+  altRatio?: number;
+  /** Optional local terrain slope in degrees */
+  slopeDeg?: number;
 }
 
 export interface ForestInstance {
@@ -601,7 +628,12 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
 /**
  * Samples a ForestField bilinearly for continuous density & nearest valid species at normalized chunk UVs.
  */
-export function sampleForestFieldUV(field: ForestField, u: number, v: number): ForestSample {
+export function sampleForestFieldUV(
+  field: ForestField,
+  u: number,
+  v: number,
+  outWeights?: Float32Array | number[],
+): ForestSample {
   const n = field.size;
   const fx = clamp(u, 0, 1) * (n - 1);
   const fy = clamp(v, 0, 1) * (n - 1);
@@ -637,13 +669,34 @@ export function sampleForestFieldUV(field: ForestField, u: number, v: number): F
     }
   }
   const hCode = field.heightScale[ni] || 128;
+  const heightFactor = field.heightFactor ? bilerp(field.heightFactor) : 1.0;
+  let typeWeights: ArrayLike<number> | undefined;
+  if (field.typeWeights && field.typeWeights.length === n * n * FOREST_WEIGHT_COUNT) {
+    const buf = outWeights ?? new Array<number>(FOREST_WEIGHT_COUNT);
+    typeWeights = buf;
+    const o00 = i00 * FOREST_WEIGHT_COUNT;
+    const o10 = i10 * FOREST_WEIGHT_COUNT;
+    const o01 = i01 * FOREST_WEIGHT_COUNT;
+    const o11 = i11 * FOREST_WEIGHT_COUNT;
+    for (let k = 0; k < FOREST_WEIGHT_COUNT; k++) {
+      buf[k] =
+        lerp(
+          lerp(field.typeWeights[o00 + k], field.typeWeights[o10 + k], tx),
+          lerp(field.typeWeights[o01 + k], field.typeWeights[o11 + k], tx),
+          ty,
+        ) / 255;
+    }
+  }
   const fType = field.forestType ? (field.forestType[ni] as ForestTypeCode) : FOREST_TYPE_NONE;
+  const baseH = decodeTreeHeightM(hCode, sp);
   return {
     density,
     species: sp,
-    heightM: decodeTreeHeightM(hCode, sp),
+    heightM: field.heightFactor ? Math.max(1.8, baseH * heightFactor) : baseH,
     shrubDensity,
     forestType: fType,
+    heightFactor,
+    typeWeights,
   };
 }
 
@@ -654,6 +707,8 @@ export interface GenerateCellParams {
   band: 'near' | 'mid';
   densityScale: number;
   maxInstances: number;
+  /** Optional deterministic map seed so ground cover & flower clusters are identical every visit */
+  seed?: number;
   sampleAt: (wx: number, wz: number) => ForestSample | null;
 }
 
@@ -664,6 +719,7 @@ export interface GenerateCellParams {
 export function generateCellInstances(params: GenerateCellParams): ForestInstance[] {
   const { cellX, cellZ, cellSizeM, band, densityScale, maxInstances, sampleAt } = params;
   if (densityScale <= 0.01 || maxInstances <= 0) return [];
+  const mapSeed = (params.seed ?? 0) | 0;
 
   const out: ForestInstance[] = [];
   const minX = cellX * cellSizeM;
@@ -674,7 +730,9 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
   const baseStep = band === 'near' ? 2.15 / Math.sqrt(clamp(densityScale, 0.25, 2.0)) : 14.0 / Math.sqrt(clamp(densityScale, 0.3, 1.8));
   const cols = Math.max(1, Math.round(cellSizeM / baseStep));
   const step = cellSizeM / cols;
-  const seedBase = band === 'near' ? 7103 : 8209;
+  const seedBase = (band === 'near' ? 7103 : 8209) + ((mapSeed & 0x3fff) * 13);
+  const patchSeed = 9109 + (mapSeed & 0xffff);
+  const dScaleClamped = clamp(densityScale, 0.0, 1.5);
 
   for (let gz = 0; gz < cols; gz++) {
     for (let gx = 0; gx < cols; gx++) {
@@ -689,122 +747,190 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
 
       const sample = sampleAt(wx, wz);
       if (!sample) continue;
+
       const isGladeClearing = sample.forestType === FOREST_TYPE_SUNNY_GLADE;
-      if (sample.species === SPECIES_NONE && !isGladeClearing) continue;
+      const wDist = sample.waterDistM;
+      const biome = sample.biomeCode;
+      // Never place anything in water (either BIOME_WATER or negative/near-zero signed water distance)
+      const isWater = biome === 0 || (wDist !== undefined && wDist < 0.8);
+      if (isWater) continue;
+
+      // MID band only handles legacy streamed tree clumps (requires tree species)
+      if (band === 'mid' && sample.species === SPECIES_NONE) continue;
 
       const keepRoll = hash2D(hx, hz, seedBase + 7);
       const dTarget = band === 'near' ? sample.density : Math.min(1, sample.density * 1.15);
       // Steeper power curve makes sparse forest edges genuinely open (few trees) while
       // deep cores (d >= 0.85) stay thick and immersive.
-      const prob = sample.species === SPECIES_NONE
+      const prob = sample.species === SPECIES_NONE || isGladeClearing
         ? 0
         : clamp(Math.pow(dTarget, 1.38) * (band === 'near' ? 0.96 : 0.94), 0, 0.98);
-      if (sample.species === SPECIES_NONE || keepRoll > prob) {
-        // Near band spawns richer ground vegetation: denser inside forests, meadow grass/bushes outside
+
+      if (sample.species === SPECIES_NONE || isGladeClearing || keepRoll > prob) {
+        // Ground cover is completely INDEPENDENT of tree species so meadows, clearings,
+        // forest edges, riverbanks, and alpine slopes all come alive deterministically.
         if (band === 'near' && out.length < maxInstances) {
           const groundRoll = hash2D(hx, hz, seedBase + 17);
           const varS = hash2D(hx, hz, seedBase + 23);
           const varT = hash2D(hx, hz, seedBase + 29);
-          const inGlade = isGladeClearing;
-          const inForest = sample.density > 0.22;
+          const varU = hash2D(hx, hz, seedBase + 37);
 
-          if (inGlade) {
-            // Sunny Glade: wide sunlit wildflower meadow with gentle grass clumps and rare low perimeter shrubs
-            const gladeProb = clamp((0.56 + sample.shrubDensity * 0.26) * clamp(densityScale, 0.35, 1.5), 0.35, 0.88);
-            if (groundRoll < gladeProb) {
-              let gk: GroundFloraKind = 'wildflower';
-              let h = 0.42 + varS * 0.34;
-              let w = 0.78 + varS * 0.56;
-              if (varT > 0.50) {
-                gk = 'wildflower';
-                h = 0.46 + varS * 0.38;
-                w = 0.88 + varS * 0.62;
-              } else if (varT > 0.22) {
-                gk = 'grass';
-                h = 0.44 + varS * 0.42;
-                w = 0.86 + varS * 0.68;
-              } else if (varT > 0.06) {
-                gk = 'tallGrass';
-                h = 0.66 + varS * 0.52;
-                w = 1.02 + varS * 0.76;
-              } else {
-                gk = 'bush';
-                h = 0.92 + varS * 0.75;
-                w = 1.4 + varS * 1.1;
-              }
-              out.push({
-                wx,
-                wz,
-                species: sample.species,
-                heightM: h,
-                widthM: w,
-                trunkRadiusM: 0,
-                yaw: varS * Math.PI * 2,
-                isUndergrowth: true,
-                groundKind: gk,
-              });
-            }
-            continue;
-          }
+          const slopeDeg = sample.slopeDeg ?? 0;
+          if (slopeDeg > 37) continue; // Sheer rock faces stay bare
 
-          const groundProb = clamp(
-            (sample.shrubDensity * 0.52 + sample.density * 0.26) * clamp(densityScale, 0.25, 1.5),
-            0.0,
-            0.80,
-          );
-          if (sample.shrubDensity > 0.14 && groundRoll < groundProb) {
-            let groundKind: GroundFloraKind = 'bush';
-            let h = 1.2 + varS * 1.4;
-            let w = 1.7 + varS * 1.5;
+          const altRatio = sample.altRatio ?? 0.25;
+          const moisture = sample.moisture ?? clamp(0.45 + sample.density * 0.2, 0, 1);
+          const bankCode = sample.bankCode ?? 0;
+          const bankWeight = sample.bankWeight ?? 0;
+          const isWetBank =
+            (bankWeight > 0.28 && (bankCode === 5 || bankCode === 3)) ||
+            (wDist !== undefined && wDist >= 0.8 && wDist < 8.5 && (bankCode === 5 || bankCode === 3 || moisture > 0.58));
+          const isDryBank = bankWeight > 0.35 && (bankCode === 1 || bankCode === 2 || bankCode === 4);
+          const isRock = biome === 3 || slopeDeg > 28;
+          const isSand = biome === 5;
+          const isSoil = biome === 4;
+          const isForestCore = sample.density > 0.45;
+          const isForestEdge = sample.density > 0.08 && sample.density <= 0.45;
 
-            if (inForest && sample.density > 0.50 && varT > 0.86) {
-              // Fallen mossy log on forest floor
-              groundKind = 'fallenLog';
-              h = 0.34 + varS * 0.22; // log diameter
-              w = 3.2 + varS * 3.8;   // log length
-            } else if (inForest && varT > 0.72) {
-              groundKind = 'mushroom';
-              h = 0.32 + varS * 0.28;
-              w = 0.55 + varS * 0.45;
-            } else if (inForest && varT > 0.42) {
-              groundKind = 'fern';
-              h = 0.85 + varS * 0.85;
-              w = 1.25 + varS * 1.1;
-            } else if (varT > 0.22) {
-              groundKind = inForest ? 'tallGrass' : 'grass';
-              h = (inForest ? 0.8 : 0.55) + varS * 0.6;
-              w = 1.0 + varS * 0.85;
-            } else {
-              groundKind = 'bush';
-              h = 1.15 + varS * 1.35;
-              w = 1.65 + varS * 1.45;
-            }
-
+          const pushGround = (gk: GroundFloraKind, h: number, w: number, sp?: ForestSpeciesCode, tilt = 0) => {
             out.push({
               wx,
               wz,
-              species: sample.species,
+              species: sp ?? sample.species,
               heightM: h,
               widthM: w,
               trunkRadiusM: 0,
               yaw: varS * Math.PI * 2,
               isUndergrowth: true,
-              groundKind,
-              tilt: groundKind === 'fallenLog' ? (varS - 0.5) * 0.08 : 0,
+              groundKind: gk,
+              tilt,
             });
-          } else if (!inForest && sample.shrubDensity > 0.06 && groundRoll < Math.max(0.24, sample.shrubDensity * 0.65)) {
-            // Scattered meadow & rocky-bench grass tufts in open areas
-            out.push({
-              wx,
-              wz,
-              species: sample.species,
-              heightM: 0.48 + varS * 0.5,
-              widthM: 0.85 + varS * 0.7,
-              trunkRadiusM: 0,
-              yaw: varS * Math.PI * 2,
-              isUndergrowth: true,
-              groundKind: varT > 0.62 ? 'tallGrass' : 'grass',
-            });
+          };
+
+          // 1. Sunny Glade clearing: lush wildflower meadow with clustered warm/cool flowers & grass
+          if (isGladeClearing) {
+            const gladeProb = clamp((0.68 + sample.shrubDensity * 0.24) * dScaleClamped, 0.0, 0.94);
+            if (groundRoll < gladeProb) {
+              const flKindNoise = fbm2D(wx * 0.018, wz * 0.018, 2, patchSeed + 613);
+              if (varT > 0.44) {
+                const useCool = flKindNoise > 0.56 || (flKindNoise > 0.46 && varU > 0.5);
+                pushGround(useCool ? 'wildflowerCool' : 'wildflower', 0.44 + varS * 0.36, 0.86 + varS * 0.62);
+              } else if (varT > 0.18) {
+                pushGround('grass', 0.42 + varS * 0.38, 0.88 + varS * 0.66);
+              } else if (varT > 0.05) {
+                pushGround('tallGrass', 0.66 + varS * 0.48, 1.02 + varS * 0.72);
+              } else {
+                pushGround('bush', 0.88 + varS * 0.70, 1.35 + varS * 1.05);
+              }
+            }
+            continue;
+          }
+
+          // 2. Wet riverbanks & calm reed shallows (strictly outside water)
+          if (isWetBank) {
+            const reedProb = clamp((0.46 + moisture * 0.28) * dScaleClamped, 0.0, 0.80);
+            if (groundRoll < reedProb) {
+              if (varT > 0.42) pushGround('reed', 1.15 + varS * 0.95, 0.85 + varS * 0.65);
+              else if (varT > 0.14) pushGround('sedge', 0.62 + varS * 0.44, 0.95 + varS * 0.62);
+              else pushGround('stone', 0.32 + varS * 0.28, 0.62 + varS * 0.52);
+            }
+            continue;
+          }
+
+          // 3. Sparse rock, sand, dry banks, soil, and high alpine ridges
+          if (isRock || isSand || isDryBank || (altRatio > 0.88 && !isForestCore)) {
+            const sparseBase = isSand ? 0.10 : isDryBank ? 0.14 : isRock ? 0.18 : 0.20;
+            const sparseProb = clamp(sparseBase * dScaleClamped, 0.0, 0.34);
+            if (groundRoll < sparseProb) {
+              if (varT > 0.52) pushGround('stone', 0.30 + varS * 0.36, 0.58 + varS * 0.62);
+              else if (varT > 0.16) pushGround('dryTuft', 0.36 + varS * 0.34, 0.72 + varS * 0.56);
+              else if (!isSand && slopeDeg < 22) pushGround('grass', 0.34 + varS * 0.26, 0.68 + varS * 0.44);
+            }
+            continue;
+          }
+
+          // 4. Deep forest floor: ferns, mushrooms, fallen logs/branches, tall grass, shrubs & mossy stones
+          //    (leaf/needle litter & moss are painted in the ground shader from baked tree positions)
+          if (isForestCore) {
+            const forestProb = clamp(
+              (sample.shrubDensity * 0.56 + sample.density * 0.28) * dScaleClamped,
+              0.0,
+              0.84,
+            );
+            if (sample.shrubDensity > 0.08 && groundRoll < forestProb) {
+              if (varT > 0.88 && slopeDeg < 22) {
+                pushGround('fallenLog', 0.30 + varS * 0.22, 2.8 + varS * 3.8, undefined, (varS - 0.5) * 0.08);
+              } else if (varT > 0.76) {
+                pushGround('mushroom', 0.28 + varS * 0.26, 0.50 + varS * 0.44);
+              } else if (varT > 0.42) {
+                pushGround('fern', 0.78 + varS * 0.78, 1.18 + varS * 1.05);
+              } else if (varT > 0.22) {
+                pushGround('tallGrass', 0.68 + varS * 0.52, 0.96 + varS * 0.72);
+              } else if (varT > 0.08) {
+                pushGround('bush', 1.05 + varS * 1.25, 1.55 + varS * 1.35);
+              } else {
+                pushGround('stone', 0.32 + varS * 0.30, 0.62 + varS * 0.56);
+              }
+            }
+            continue;
+          }
+
+          // 5. Forest edge blend: taller grass, shrubs, saplings, ferns, stones & edge wildflowers
+          if (isForestEdge) {
+            const edgeProb = clamp(
+              (0.56 + sample.shrubDensity * 0.28) * dScaleClamped,
+              0.0,
+              0.88,
+            );
+            if (groundRoll < edgeProb) {
+              const flCluster = fbm2D(wx * 0.045, wz * 0.045, 2, patchSeed + 419);
+              const flKind = fbm2D(wx * 0.018, wz * 0.018, 2, patchSeed + 613);
+              if (varT > 0.90 && slopeDeg < 24 && sample.species !== SPECIES_NONE) {
+                // Short non-colliding edge sapling
+                pushGround('sapling', 1.85 + varS * 1.95, 1.15 + varS * 0.95, sample.species);
+              } else if (varT > 0.74) {
+                pushGround('bush', 1.0 + varS * 1.15, 1.5 + varS * 1.25);
+              } else if (varT > 0.58) {
+                pushGround('fern', 0.72 + varS * 0.60, 1.10 + varS * 0.85);
+              } else if (flCluster > 0.66 && varT > 0.42) {
+                const useCool = flKind > 0.54;
+                pushGround(useCool ? 'wildflowerCool' : 'wildflower', 0.44 + varS * 0.32, 0.82 + varS * 0.54);
+              } else if (varT > 0.16) {
+                pushGround('tallGrass', 0.68 + varS * 0.54, 1.0 + varS * 0.76);
+              } else if (varT > 0.07) {
+                pushGround('grass', 0.42 + varS * 0.34, 0.84 + varS * 0.58);
+              } else {
+                pushGround('stone', 0.30 + varS * 0.28, 0.60 + varS * 0.52);
+              }
+            }
+            continue;
+          }
+
+          // 6. Open meadows & clearings (BIOME_GRASS / open soil): dense short grass, tall-grass patches,
+          //    clustered 1-2 colour muted flowers, dry tufts, occasional shrubs & mossy stones
+          const tallPatch = fbm2D(wx * 0.038, wz * 0.038, 2, patchSeed + 211);
+          const flCluster = fbm2D(wx * 0.045, wz * 0.045, 2, patchSeed + 419);
+          const flKind = fbm2D(wx * 0.018, wz * 0.018, 2, patchSeed + 613);
+          const dryBias = clamp((0.52 - moisture) * 0.9 + Math.max(0, altRatio - 0.55) * 0.8 + (isSoil ? 0.32 : 0), 0, 0.75);
+
+          const meadowBase = isSoil ? 0.36 : 0.74;
+          const meadowProb = clamp(meadowBase * dScaleClamped, 0.0, 0.92);
+          if (groundRoll < meadowProb) {
+            if (flCluster > 0.63 && !isSoil && varT > 0.44 && varT < 0.84) {
+              // Tight flower cluster locked to 1-2 muted colours per patch (warm ivory/buttercup OR cool lavender/blue)
+              const useCool = flKind > 0.55 || (flKind > 0.47 && varU > 0.5);
+              pushGround(useCool ? 'wildflowerCool' : 'wildflower', 0.40 + varS * 0.30, 0.80 + varS * 0.54);
+            } else if (varT > 0.95) {
+              pushGround('stone', 0.28 + varS * 0.28, 0.58 + varS * 0.54);
+            } else if (varT > 0.89 && !isSoil) {
+              pushGround('bush', 0.82 + varS * 0.82, 1.25 + varS * 1.05);
+            } else if (varT < dryBias * 0.55 || (dryBias > 0.42 && varU > 0.58)) {
+              pushGround('dryTuft', 0.40 + varS * 0.36, 0.78 + varS * 0.58);
+            } else if (tallPatch > 0.56 && varT > 0.28) {
+              pushGround('tallGrass', 0.62 + varS * 0.48, 0.96 + varS * 0.68);
+            } else {
+              pushGround('grass', 0.36 + varS * 0.32, 0.82 + varS * 0.58);
+            }
           }
         }
         continue;

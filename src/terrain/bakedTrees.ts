@@ -8,6 +8,15 @@
 import { clamp } from '../core/math';
 import { hash2D } from '../core/noise';
 import {
+  FOREST_TYPE_ALPINE,
+  FOREST_TYPE_BOREAL,
+  FOREST_TYPE_BROADLEAF,
+  FOREST_TYPE_PINE_HEATH,
+  FOREST_TYPE_RIPARIAN,
+  FOREST_WEIGHT_COUNT,
+  pickWeightedForestType,
+} from '../world/biomeEcology';
+import {
   decodeTreeHeightM,
   sampleForestFieldUV,
   SPECIES_AUTUMN_BROADLEAF,
@@ -312,13 +321,14 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
   const accumMap = new Map<string, CellAccum>();
   let totalTrees = 0;
 
-  // Pre-compute max glade bounding radius squared for fast rejection outside glades
+  // Pre-compute max glade bounding radius squared for fast rejection outside irregular glades
   const gladeBounds = glades.map((g) => ({
     site: g,
-    maxR: g.radiusM * Math.max(1, g.aspect) * 1.58,
+    maxR: g.radiusM * Math.max(1, g.aspect) * 1.88,
   }));
 
   const reportEvery = Math.max(1, Math.floor(cols / 16));
+  const weightsScratch = new Float32Array(FOREST_WEIGHT_COUNT);
 
   for (let gz = 0; gz < cols; gz++) {
     if (input.onProgress && gz % reportEvery === 0) {
@@ -340,6 +350,7 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
       let sampleDensity = 0;
       let sampleSpecies: ForestSpeciesCode = SPECIES_NONE;
       let sampleHeightM = 18;
+      let sampleWeights: ArrayLike<number> | undefined;
       let insideGladeRing = false;
 
       // Fast check against rare Sunny Glade clearings / framing rings
@@ -382,19 +393,21 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
         const fxi = clamp(Math.floor(u * (fn - 1)), 0, fn - 1);
         const fzi = clamp(Math.floor(v * (fn - 1)), 0, fn - 1);
         const roughD = forestField.density[fzi * fn + fxi];
-        if (roughD < 4) continue;
+        if (roughD < 3) continue;
 
-        const base = sampleForestFieldUV(forestField, u, v);
+        const base = sampleForestFieldUV(forestField, u, v, weightsScratch);
         sampleDensity = base.density;
         sampleSpecies = base.species;
         sampleHeightM = base.heightM;
+        sampleWeights = base.typeWeights;
       }
 
-      if (sampleSpecies === SPECIES_NONE || sampleDensity < 0.015) continue;
+      if (sampleSpecies === SPECIES_NONE || sampleDensity < 0.012) continue;
 
       // Deterministic placement roll matching natural sparse-edge -> thick-core curve
+      // (slightly softer exponent keeps total tree count balanced with wider 60-180 m soft edges & lone meadow trees)
       const keepRoll = hashGrid01(gx, gz, seed ^ 0x9e3779b1);
-      const prob = clamp(Math.pow(sampleDensity, 1.25) * 0.96, 0, 0.96);
+      const prob = clamp(Math.pow(sampleDensity, 1.18) * 0.96, 0, 0.96);
       if (keepRoll > prob) continue;
 
       // Deterministic species variation & height variance
@@ -404,16 +417,43 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
       const varA = hashId01(id, seed ^ 0x9e3779b9);
 
       let instSpecies: ForestSpeciesCode = sampleSpecies;
-      const deadChance = sampleDensity > 0.62 ? 0.055 : sampleDensity > 0.28 ? 0.028 : 0.012;
-      if (!insideGladeRing && varC < deadChance && sampleSpecies !== SPECIES_DWARF_PINE) {
+      // Gradual 100-200 m biome-to-biome species mixing from shared 6-channel weights
+      if (!insideGladeRing && sampleWeights) {
+        const varT = hashId01(id, seed ^ 0x3b8f2d11);
+        const pickedType = pickWeightedForestType(sampleWeights, varT);
+        if (pickedType === FOREST_TYPE_ALPINE) {
+          instSpecies = SPECIES_DWARF_PINE;
+        } else if (pickedType === FOREST_TYPE_RIPARIAN) {
+          instSpecies = varC > 0.45 ? SPECIES_WILLOW : SPECIES_BIRCH;
+        } else if (pickedType === FOREST_TYPE_BOREAL) {
+          instSpecies = varC > 0.80 ? SPECIES_BIRCH : SPECIES_CONIFER;
+        } else if (pickedType === FOREST_TYPE_PINE_HEATH) {
+          instSpecies = varC > 0.76 ? SPECIES_BIRCH : SPECIES_PINE;
+        } else if (pickedType === FOREST_TYPE_BROADLEAF) {
+          instSpecies = varC > 0.76 ? SPECIES_BIRCH : SPECIES_BROADLEAF;
+        } else {
+          // Mixed woods bridge
+          instSpecies =
+            varC < 0.34
+              ? SPECIES_CONIFER
+              : varC > 0.74
+                ? SPECIES_BIRCH
+                : varC > 0.60
+                  ? SPECIES_PINE
+                  : SPECIES_BROADLEAF;
+        }
+      }
+
+      const deadChance = sampleDensity > 0.62 ? 0.055 : sampleDensity > 0.28 ? 0.025 : 0.008;
+      if (!insideGladeRing && varC < deadChance && instSpecies !== SPECIES_DWARF_PINE && sampleDensity > 0.16) {
         instSpecies = SPECIES_DEAD_TREE;
-      } else if (sampleSpecies === SPECIES_BROADLEAF && varC > 0.72) {
+      } else if (instSpecies === SPECIES_BROADLEAF && varC > 0.72) {
         instSpecies = SPECIES_AUTUMN_BROADLEAF;
-      } else if (sampleSpecies === SPECIES_CONIFER && varC > 0.88) {
+      } else if (instSpecies === SPECIES_CONIFER && varC > 0.88) {
         instSpecies = SPECIES_PINE;
       }
 
-      const treeH = clamp(sampleHeightM * (0.72 + varB * 0.56), 2.2, MAX_BAKED_TREE_HEIGHT_M);
+      const treeH = clamp(sampleHeightM * (0.72 + varB * 0.56), 1.6, MAX_BAKED_TREE_HEIGHT_M);
       const estW = treeH * speciesWidthRatio(instSpecies) * (0.86 + varA * 0.28);
 
       // Final heightfield elevation & treeline check

@@ -30,6 +30,7 @@ import { buildForestFieldFromBiomeMaskPure } from './bakedForestBuilder';
 import { createBiomeTerrainMaterial } from './biomeTerrainShader';
 import { buildAdaptiveChunkGeometry } from './chunkLodBuilder';
 import { sampleHeightfieldWorld, transformElevWithSliders } from './heightfield';
+import { buildTreeLitterMap } from './litterMap';
 import type { HeightSampler } from './heightSampler';
 import { buildLakesGeometry } from './lakeGeometry';
 import { buildWaterMeshFromSdf } from './waterMeshBuilder';
@@ -102,9 +103,12 @@ export class HeightfieldWorld {
   private flowGridPerSide = 1;
   private map: GeneratedMapData | null = null;
   private forestField: ForestField | null = null;
-  private biomeTex: THREE.DataTexture | null = null;
-  private bankTex: THREE.DataTexture | null = null;
+  private biomeBankTex: THREE.DataTexture | null = null;
+  private extraGroundAtlas: THREE.CanvasTexture | null = null;
   private tintTex: THREE.DataTexture | null = null;
+  private ecoTex: THREE.DataTexture | null = null;
+  private litterTex: THREE.DataTexture | null = null;
+  private borderMat: THREE.MeshBasicMaterial | null = null;
   private terrainMat: THREE.MeshLambertMaterial | null = null;
   private waterMat: THREE.MeshLambertMaterial | null = null;
   private reedMesh: THREE.InstancedMesh | null = null;
@@ -168,41 +172,63 @@ export class HeightfieldWorld {
     }
     this.buildRiverFlowIndex(data);
 
-    // 1. Biome mask R8 texture + Bank/Beach RG texture (downsampled to <= 512 for fast upload)
+    // 1. Combined RGBA biome+bank texture (R=warped biome, G=exact bank code, B=exact bank weight, A=255)
+    // Keeps fragment shader texture units well under WebGL MAX_TEXTURE_IMAGE_UNITS (16).
     const texSize = Math.min(512, data.gridSize);
-    const biomeBuf = new Uint8Array(texSize * texSize);
-    const bankBuf = new Uint8Array(texSize * texSize * 2);
+    const biomeBankBuf = new Uint8Array(texSize * texSize * 4);
+    const ecoSrc = data.ecology;
     for (let z = 0; z < texSize; z++) {
       const sz = Math.min(data.gridSize - 1, Math.round((z / (texSize - 1)) * (data.gridSize - 1)));
+      const ez = ecoSrc ? Math.min(ecoSrc.size - 1, Math.round((z / (texSize - 1)) * (ecoSrc.size - 1))) : 0;
       for (let x = 0; x < texSize; x++) {
         const sx = Math.min(data.gridSize - 1, Math.round((x / (texSize - 1)) * (data.gridSize - 1)));
         const srcIdx = sz * data.gridSize + sx;
-        const dstIdx = z * texSize + x;
-        biomeBuf[dstIdx] = data.biomeMask[srcIdx];
-        bankBuf[dstIdx * 2] = data.bankMask[srcIdx];
-        bankBuf[dstIdx * 2 + 1] = data.bankWeight[srcIdx];
+        const dstO = (z * texSize + x) * 4;
+        if (ecoSrc) {
+          const ex = Math.min(ecoSrc.size - 1, Math.round((x / (texSize - 1)) * (ecoSrc.size - 1)));
+          biomeBankBuf[dstO] = ecoSrc.warpedBiomeMask[ez * ecoSrc.size + ex];
+        } else {
+          biomeBankBuf[dstO] = data.biomeMask[srcIdx];
+        }
+        biomeBankBuf[dstO + 1] = data.bankMask[srcIdx];
+        biomeBankBuf[dstO + 2] = data.bankWeight[srcIdx];
+        biomeBankBuf[dstO + 3] = 255;
       }
     }
 
-    this.biomeTex = new THREE.DataTexture(biomeBuf, texSize, texSize, THREE.RedFormat);
-    this.biomeTex.magFilter = THREE.NearestFilter;
-    this.biomeTex.minFilter = THREE.NearestFilter;
-    this.biomeTex.generateMipmaps = false;
-    this.biomeTex.unpackAlignment = 1;
-    this.biomeTex.flipY = false;
-    this.biomeTex.wrapS = THREE.ClampToEdgeWrapping;
-    this.biomeTex.wrapT = THREE.ClampToEdgeWrapping;
-    this.biomeTex.needsUpdate = true;
+    this.biomeBankTex = new THREE.DataTexture(biomeBankBuf, texSize, texSize, THREE.RGBAFormat);
+    this.biomeBankTex.magFilter = THREE.NearestFilter;
+    this.biomeBankTex.minFilter = THREE.NearestFilter;
+    this.biomeBankTex.generateMipmaps = false;
+    this.biomeBankTex.unpackAlignment = 1;
+    this.biomeBankTex.flipY = false;
+    this.biomeBankTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.biomeBankTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.biomeBankTex.needsUpdate = true;
 
-    this.bankTex = new THREE.DataTexture(bankBuf, texSize, texSize, THREE.RGFormat);
-    this.bankTex.magFilter = THREE.NearestFilter;
-    this.bankTex.minFilter = THREE.NearestFilter;
-    this.bankTex.generateMipmaps = false;
-    this.bankTex.unpackAlignment = 1;
-    this.bankTex.flipY = false;
-    this.bankTex.wrapS = THREE.ClampToEdgeWrapping;
-    this.bankTex.wrapT = THREE.ClampToEdgeWrapping;
-    this.bankTex.needsUpdate = true;
+    if (!this.extraGroundAtlas) {
+      const tilePx = 128;
+      const atlasCanvas = document.createElement('canvas');
+      atlasCanvas.width = tilePx * 2;
+      atlasCanvas.height = tilePx * 2;
+      const ctx = atlasCanvas.getContext('2d')!;
+      ctx.imageSmoothingEnabled = false;
+      // Top row (flipY=true => v in [0.5, 1.0]): sand=(0,0), gravel=(1,0)
+      // Bottom row (flipY=true => v in [0.0, 0.5]): mud=(0,1), snow=(1,1)
+      ctx.drawImage(this.groundTex.sand.image as CanvasImageSource, 0, 0, tilePx, tilePx);
+      ctx.drawImage(this.groundTex.gravel.image as CanvasImageSource, tilePx, 0, tilePx, tilePx);
+      ctx.drawImage(this.groundTex.mud.image as CanvasImageSource, 0, tilePx, tilePx, tilePx);
+      ctx.drawImage(this.groundTex.snow.image as CanvasImageSource, tilePx, tilePx, tilePx, tilePx);
+      const atlas = new THREE.CanvasTexture(atlasCanvas);
+      atlas.magFilter = THREE.NearestFilter;
+      atlas.minFilter = THREE.NearestFilter;
+      atlas.generateMipmaps = false;
+      atlas.wrapS = THREE.ClampToEdgeWrapping;
+      atlas.wrapT = THREE.ClampToEdgeWrapping;
+      atlas.colorSpace = THREE.SRGBColorSpace;
+      atlas.needsUpdate = true;
+      this.extraGroundAtlas = atlas;
+    }
 
     // 2. Blurred natural RGB colour template texture (padded RGBA for universal WebGL2 compatibility)
     const tSize = data.colorTintSize;
@@ -223,18 +249,59 @@ export class HeightfieldWorld {
     this.tintTex.wrapT = THREE.ClampToEdgeWrapping;
     this.tintTex.needsUpdate = true;
 
+    if (ecoSrc && ecoSrc.ecoRgba.length === ecoSrc.size * ecoSrc.size * 4) {
+      this.ecoTex = new THREE.DataTexture(
+        new Uint8Array(ecoSrc.ecoRgba),
+        ecoSrc.size,
+        ecoSrc.size,
+        THREE.RGBAFormat,
+      );
+      this.ecoTex.magFilter = THREE.LinearFilter;
+      this.ecoTex.minFilter = THREE.LinearFilter;
+      this.ecoTex.generateMipmaps = false;
+      this.ecoTex.unpackAlignment = 1;
+      this.ecoTex.flipY = false;
+      this.ecoTex.wrapS = THREE.ClampToEdgeWrapping;
+      this.ecoTex.wrapT = THREE.ClampToEdgeWrapping;
+      this.ecoTex.needsUpdate = true;
+    } else {
+      this.ecoTex = null;
+    }
+
+    const litter = buildTreeLitterMap(data.bakedTrees, data.sizeM, data.halfM, 256);
+    if (litter.hasAny) {
+      this.litterTex = new THREE.DataTexture(
+        new Uint8Array(litter.rgba),
+        litter.size,
+        litter.size,
+        THREE.RGBAFormat,
+      );
+      this.litterTex.magFilter = THREE.LinearFilter;
+      this.litterTex.minFilter = THREE.LinearFilter;
+      this.litterTex.generateMipmaps = false;
+      this.litterTex.unpackAlignment = 1;
+      this.litterTex.flipY = false;
+      this.litterTex.wrapS = THREE.ClampToEdgeWrapping;
+      this.litterTex.wrapT = THREE.ClampToEdgeWrapping;
+      this.litterTex.needsUpdate = true;
+    } else {
+      this.litterTex = null;
+    }
+
     const scaledMaxElev = transformElevWithSliders(data.maxElev, data.minElev, data.maxElev, data.params);
     this.terrainMat = createBiomeTerrainMaterial(
-      this.biomeTex,
+      this.biomeBankTex,
       texSize,
-      this.bankTex,
       this.tintTex,
       this.groundTex,
+      this.extraGroundAtlas,
       this.cliffTex,
       this.shared,
       data.sizeM,
       data.minElev,
       Math.max(data.minElev + 1, scaledMaxElev),
+      this.ecoTex ?? undefined,
+      this.litterTex ?? undefined,
     );
 
     // 3. Register exact final 4 m heightfield as single source of truth for player/world collision
@@ -630,7 +697,11 @@ export class HeightfieldWorld {
   }
 
   private buildBorderWalls(data: GeneratedMapData): void {
-    const skirtMat = new THREE.MeshBasicMaterial({ color: 0x161410, side: THREE.DoubleSide });
+    const skirtMat = new THREE.MeshBasicMaterial({
+      color: this.shared.uFogColor.value.clone(),
+      side: THREE.DoubleSide,
+    });
+    this.borderMat = skirtMat;
     const h = 140;
     const half = data.halfM;
     const addSide = (w: number, x: number, z: number, ry: number) => {
@@ -646,9 +717,17 @@ export class HeightfieldWorld {
     addSide(data.sizeM, half, 0, -Math.PI * 0.5);
   }
 
+  /** Keeps the outer map border skirt tinted to the live horizon fog colour so no dark edge shows. */
+  setBorderFogColor(color: THREE.Color): void {
+    if (this.borderMat) {
+      this.borderMat.color.copy(color);
+    }
+  }
+
   private buildForestFieldFromBiomeMask(data: GeneratedMapData, treeLineM: number): ForestField {
     return buildForestFieldFromBiomeMaskPure({
       lat: data.params.lat,
+      lon: data.params.lon,
       sizeM: data.sizeM,
       halfM: data.halfM,
       gridSize: data.gridSize,
@@ -664,6 +743,7 @@ export class HeightfieldWorld {
       bankMask: data.bankMask,
       bankWeight: data.bankWeight,
       treeLineM,
+      ecology: data.ecology,
     });
   }
 
@@ -806,7 +886,7 @@ export class HeightfieldWorld {
 
   clampToWorldBorder(pos: { x: number; z: number }): void {
     if (!this.map) return;
-    const pad = 3;
+    const pad = 0.8;
     pos.x = clamp(pos.x, -this.map.halfM + pad, this.map.halfM - pad);
     pos.z = clamp(pos.z, -this.map.halfM + pad, this.map.halfM - pad);
   }
@@ -1071,12 +1151,15 @@ export class HeightfieldWorld {
     this.terrainMat = null;
     this.waterMat?.dispose();
     this.waterMat = null;
-    this.biomeTex?.dispose();
-    this.biomeTex = null;
-    this.bankTex?.dispose();
-    this.bankTex = null;
+    this.biomeBankTex?.dispose();
+    this.biomeBankTex = null;
     this.tintTex?.dispose();
     this.tintTex = null;
+    this.ecoTex?.dispose();
+    this.ecoTex = null;
+    this.litterTex?.dispose();
+    this.litterTex = null;
+    this.borderMat = null;
     this.map = null;
     this.forestField = null;
     this.totalTris = 0;
@@ -1084,6 +1167,8 @@ export class HeightfieldWorld {
 
   dispose(): void {
     this.clear();
+    this.extraGroundAtlas?.dispose();
+    this.extraGroundAtlas = null;
     this.group.parent?.remove(this.group);
   }
 }

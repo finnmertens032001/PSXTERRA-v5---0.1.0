@@ -87,6 +87,30 @@ function toSwimConfig(cfg: AppConfig): SwimConfig {
   };
 }
 
+export interface WorldBoundsConstraint {
+  halfM: number;
+  padM: number;
+}
+
+function applySlidingBorderClamp(state: PlayerState, bounds?: WorldBoundsConstraint): void {
+  if (!bounds) return;
+  const limit = Math.max(4, bounds.halfM - bounds.padM);
+  if (state.x < -limit) {
+    state.x = -limit;
+    if ((state.swimVx ?? 0) < 0) state.swimVx = 0;
+  } else if (state.x > limit) {
+    state.x = limit;
+    if ((state.swimVx ?? 0) > 0) state.swimVx = 0;
+  }
+  if (state.z < -limit) {
+    state.z = -limit;
+    if ((state.swimVz ?? 0) < 0) state.swimVz = 0;
+  } else if (state.z > limit) {
+    state.z = limit;
+    if ((state.swimVz ?? 0) > 0) state.swimVz = 0;
+  }
+}
+
 export function stepPlayer(
   state: PlayerState,
   controls: PlayerControls,
@@ -96,6 +120,7 @@ export function stepPlayer(
   flatGroundY?: number,
   forestEnv?: ForestCollisionEnv,
   waterAt?: (wx: number, wz: number) => WaterInfo | null,
+  worldBounds?: WorldBoundsConstraint,
 ): void {
   const dt = clamp(dtRaw, 0, 0.05);
   const inp = controls.input;
@@ -150,6 +175,7 @@ export function stepPlayer(
     const speed = inp.run ? cfg.FLY_SPEED_MPS * 2.2 : cfg.FLY_SPEED_MPS;
     state.x += moveX * speed * dt;
     state.z += moveZ * speed * dt;
+    applySlidingBorderClamp(state, worldBounds);
     let moveY = 0;
     if (inp.jump) moveY += 1;
     if (inp.crouch) moveY -= 1;
@@ -215,6 +241,7 @@ export function stepPlayer(
     state.vy = swimState.vy;
     state.swimVx = swimState.vx;
     state.swimVz = swimState.vz;
+    applySlidingBorderClamp(state, worldBounds);
     state.swimming = swimState.swimming;
     state.wasInWater = swimState.wasInWater;
     state.swimBobPhase = swimState.swimBobPhase;
@@ -335,6 +362,7 @@ export function stepPlayer(
     }
   }
   state.slopeDeg = slopeDeg;
+  applySlidingBorderClamp(state, worldBounds);
 
   const finalGround =
     flatGroundY !== undefined ? flatGroundY : sampler.heightAt(state.x, state.z) ?? groundHere;

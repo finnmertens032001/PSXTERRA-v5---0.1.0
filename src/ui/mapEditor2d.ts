@@ -23,7 +23,10 @@ import type {
 } from '../terrain/mapTypes';
 import {
   BIOME_VIEW_LEGEND,
+  computeBlendedForestViewRgb,
   computeMapEcology,
+  FOREST_TYPE_SUNNY_GLADE,
+  FOREST_WEIGHT_COUNT,
   getBiomeViewColor,
   type ForestTypeCode,
 } from '../world/biomeEcology';
@@ -228,20 +231,23 @@ export class MapEditor2D {
   }
 
   setBiomePreview(preview: MapPreviewData, lat: number, treeLineM: number): void {
-    const eco = computeMapEcology({
-      heights: preview.heights,
-      gridSize: preview.gridSize,
-      sizeM: preview.sizeM,
-      biomeMask: preview.biomeMask,
-      bankMask: preview.bankMask,
-      bankWeight: new Uint8Array(preview.bankWeight.length).map((_, i) => Math.round(clamp(preview.bankWeight[i], 0, 1) * 255)),
-      activeWaterSurface: preview.waterSurface,
-      waterSdf: preview.waterSdf,
-      waterSdfSize: preview.waterSdf ? preview.gridSize : undefined,
-      lat,
-      treeLineM,
-      outSize: Math.min(128, preview.gridSize),
-    });
+    const eco =
+      preview.ecology ??
+      computeMapEcology({
+        heights: preview.heights,
+        gridSize: preview.gridSize,
+        sizeM: preview.sizeM,
+        biomeMask: preview.biomeMask,
+        bankMask: preview.bankMask,
+        bankWeight: new Uint8Array(preview.bankWeight.length).map((_, i) => Math.round(clamp(preview.bankWeight[i], 0, 1) * 255)),
+        activeWaterSurface: preview.waterSurface,
+        waterSdf: preview.waterSdf,
+        waterSdfSize: preview.waterSdf ? preview.gridSize : undefined,
+        lat,
+        treeLineM,
+        outSize: Math.min(128, preview.gridSize),
+        sunnyGlades: preview.sunnyGlades,
+      });
 
     const n = eco.size;
     const off = document.createElement('canvas');
@@ -252,20 +258,46 @@ export class MapEditor2D {
       const img = octx.createImageData(n, n);
       const d = img.data;
       const g = preview.gridSize;
+      const weights = new Float32Array(FOREST_WEIGHT_COUNT);
       for (let z = 0; z < n; z++) {
         const sz = Math.min(g - 1, Math.round((z / Math.max(1, n - 1)) * (g - 1)));
         for (let x = 0; x < n; x++) {
           const sx = Math.min(g - 1, Math.round((x / Math.max(1, n - 1)) * (g - 1)));
           const si = sz * g + sx;
           const i = z * n + x;
-          const rgb = getBiomeViewColor(
-            preview.biomeMask[si] as BiomeCode,
-            preview.bankMask[si] as BankCode,
-            preview.bankWeight[si],
-            eco.forestTypes[i] as ForestTypeCode,
-            eco.edgeFactor[i] / 255,
-            !Number.isNaN(preview.waterSurface[si]),
-          );
+          const bCode = eco.warpedBiomeMask[i] as BiomeCode;
+          const fType = eco.forestTypes[i] as ForestTypeCode;
+          const edgeF = eco.edgeFactor[i] / 255;
+          const isWater = !Number.isNaN(preview.waterSurface[si]);
+          const bw = preview.bankWeight[si];
+
+          let rgb: readonly [number, number, number];
+          if (bCode === 1 && !isWater && bw <= 0.42 && fType !== FOREST_TYPE_SUNNY_GLADE) {
+            const wOff = i * FOREST_WEIGHT_COUNT;
+            for (let k = 0; k < FOREST_WEIGHT_COUNT; k++) weights[k] = eco.typeWeights[wOff + k] / 255;
+            rgb = computeBlendedForestViewRgb(weights, edgeF);
+          } else {
+            rgb = getBiomeViewColor(
+              bCode,
+              preview.bankMask[si] as BankCode,
+              bw,
+              fType,
+              edgeF,
+              isWater,
+            );
+            // Soft outer apron bleed of forest/shrub hue into neighboring grass
+            if (!isWater && bw <= 0.42 && bCode === 2 && edgeF > 0.015 && fType !== FOREST_TYPE_SUNNY_GLADE) {
+              const wOff = i * FOREST_WEIGHT_COUNT;
+              for (let k = 0; k < FOREST_WEIGHT_COUNT; k++) weights[k] = eco.typeWeights[wOff + k] / 255;
+              const frgb = computeBlendedForestViewRgb(weights, edgeF * 0.45);
+              const blend = clamp(edgeF * 1.65, 0, 0.58);
+              rgb = [
+                Math.round(rgb[0] + (frgb[0] - rgb[0]) * blend),
+                Math.round(rgb[1] + (frgb[1] - rgb[1]) * blend),
+                Math.round(rgb[2] + (frgb[2] - rgb[2]) * blend),
+              ];
+            }
+          }
           const o = i * 4;
           d[o] = rgb[0];
           d[o + 1] = rgb[1];

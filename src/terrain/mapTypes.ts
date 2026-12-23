@@ -64,7 +64,7 @@ export const COARSE_DEM_ZOOM = 10;
 export const ANALYSIS_GRID_SIZE = 192;
 export const MAX_MAP_SIZE_KM = 7;
 export const MIN_MAP_SIZE_KM = 1;
-export const MAP_DATA_VERSION = 6;
+export const MAP_DATA_VERSION = 8;
 
 export type RiverClass = 'stream' | 'river' | 'main';
 
@@ -206,6 +206,30 @@ export interface CoarseReliefData {
   heights: Float32Array;
 }
 
+/**
+ * Single shared biome & ecology snapshot driving the 2D biome view, 3D preview,
+ * ground terrain shader, undergrowth, and deterministic tree baking identically.
+ */
+export interface MapEcologySnapshot {
+  size: number;
+  /** Dominant FOREST_TYPE_* code per cell (0..7). */
+  forestTypes: Uint8Array;
+  /** Canopy density factor 0..255 (1.0 in core, tapering across 60-180 m edge into apron). */
+  edgeFactor: Uint8Array;
+  /** Tree height/age multiplier 0..255 (1.0 mature core -> 0.16-0.34 young saplings at edge). */
+  heightFactor: Uint8Array;
+  /** Undergrowth & shrub skirt intensity 0..255. */
+  shrubFactor: Uint8Array;
+  /** Signed distance in metres to core forest edge (>0 inside forest, <0 in outer apron/meadow). */
+  signedEdgeDistM: Float32Array;
+  /** RGBA 4-byte-per-cell texture payload: RGB = blended forest-type ground tint, A = forest/apron weight. */
+  ecoRgba: Uint8Array;
+  /** 6-channel normalized forest-type weights per cell (0..255): [boreal, pineHeath, mixed, broadleaf, alpine, riparian]. */
+  typeWeights: Uint8Array;
+  /** Warped & cleaned biome mask aligned to the ecology grid (water & banks never moved). */
+  warpedBiomeMask: Uint8Array;
+}
+
 /** Compact 256x256 snapshot for instant (<300ms) live 2D & 3D preview updates. */
 export interface MapPreviewData {
   gridSize: number;
@@ -226,6 +250,10 @@ export interface MapPreviewData {
   lakes: ComputedLakeMesh[];
   editMetas: UserEditMeta[];
   seaLevelY: number | null;
+  /** Shared ecology snapshot matching 2D view, 3D preview, ground shader, and tree baking. */
+  ecology?: MapEcologySnapshot;
+  /** Shared irregular Sunny Glade sites for preview parity. */
+  sunnyGlades?: BakedSunnyGladeSite[];
 }
 
 export interface WaterTileMeta {
@@ -298,6 +326,33 @@ export interface SavedPlayerState {
   timeDateIso: string;
 }
 
+/** Pure scenery-only outside landscape snapshot extending past each edge of the playable map. */
+export interface OuterLandscapeData {
+  /** How far past each edge the outer ring extends (m), typically 8000 m. */
+  extentM: number;
+  /** Playable inner map half-size (m), e.g. 3500 m for a 7x7 km map. */
+  halfM: number;
+  /** Side length of the coarse outer elevation/biome/water grid spanning [-halfM-extentM, +halfM+extentM]. */
+  gridSize: number;
+  /** Coarse outer heights in world metres (blended seamlessly to border heights over 200-400 m). */
+  heights: Float32Array;
+  /** PS1 palette RGBA texture (gridSize x gridSize): RGB = muted biome colour, A = forest patch density (0..255). */
+  biomeRgba: Uint8Array;
+  /** Outer river/lake/sea water surface Y (NaN where dry). */
+  waterSurface: Float32Array;
+  /** Number of seam samples per border edge (north, south, west, east). */
+  borderSamples: number;
+  /** Exact inner border heights for crack-free ring snapping. */
+  borderHeightsNorth: Float32Array;
+  borderHeightsSouth: Float32Array;
+  borderHeightsWest: Float32Array;
+  borderHeightsEast: Float32Array;
+  /** Thin fringe of cheap outer forest impostors: stride 6 = [x, y, z, widthM, heightM, speciesCode]. */
+  impostorSites: Float32Array;
+  minElev: number;
+  maxElev: number;
+}
+
 /** Full editable 4m heightfield map payload used by both preview and gameplay. */
 export interface GeneratedMapData {
   version?: number;
@@ -334,6 +389,10 @@ export interface GeneratedMapData {
   removedTreeIds?: number[];
   /** Deterministically baked Sunny Glade sites so clearings match baked trees everywhere. */
   sunnyGlades?: BakedSunnyGladeSite[];
+  /** Shared ecology snapshot powering ground shader, undergrowth, previews, and baking identically. */
+  ecology?: MapEcologySnapshot;
+  /** Scenery-only low-poly outer landscape & continuing rivers/forest fringe beyond the map border. */
+  outerLandscape?: OuterLandscapeData;
   /** Optional saved player state (pose, fly mode, time of day). */
   playerState?: SavedPlayerState;
   preview: MapPreviewData;

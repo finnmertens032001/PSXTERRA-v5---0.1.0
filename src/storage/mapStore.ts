@@ -9,6 +9,7 @@ import {
   type BakedTreeData,
   type GeneratedMapData,
   type MapPreviewData,
+  type OuterLandscapeData,
   type SavedMapMeta,
   type SavedPlayerState,
 } from '../terrain/mapTypes';
@@ -343,6 +344,7 @@ interface ExportedMapFileV5 {
     bakedTrees?: SerializedBakedTreeData;
     removedTreeIds?: number[];
     sunnyGlades?: BakedSunnyGladeSite[];
+    outerLandscape?: SerializedOuterLandscape;
     playerState?: SavedPlayerState;
     preview: {
       gridSize: number;
@@ -362,6 +364,63 @@ interface ExportedMapFileV5 {
       editMetas?: GeneratedMapData['preview']['editMetas'];
       seaLevelY: number | null;
     };
+  };
+}
+
+interface SerializedOuterLandscape {
+  extentM: number;
+  halfM: number;
+  gridSize: number;
+  heights: string;
+  biomeRgba: string;
+  waterSurface: string;
+  borderSamples: number;
+  borderHeightsNorth: string;
+  borderHeightsSouth: string;
+  borderHeightsWest: string;
+  borderHeightsEast: string;
+  impostorSites: string;
+  minElev: number;
+  maxElev: number;
+}
+
+function serializeOuterLandscape(o?: OuterLandscapeData): SerializedOuterLandscape | undefined {
+  if (!o) return undefined;
+  return {
+    extentM: o.extentM,
+    halfM: o.halfM,
+    gridSize: o.gridSize,
+    heights: f32ToB64(o.heights),
+    biomeRgba: u8ToB64(o.biomeRgba),
+    waterSurface: f32ToB64(o.waterSurface),
+    borderSamples: o.borderSamples,
+    borderHeightsNorth: f32ToB64(o.borderHeightsNorth),
+    borderHeightsSouth: f32ToB64(o.borderHeightsSouth),
+    borderHeightsWest: f32ToB64(o.borderHeightsWest),
+    borderHeightsEast: f32ToB64(o.borderHeightsEast),
+    impostorSites: f32ToB64(o.impostorSites),
+    minElev: o.minElev,
+    maxElev: o.maxElev,
+  };
+}
+
+function deserializeOuterLandscape(s?: SerializedOuterLandscape): OuterLandscapeData | undefined {
+  if (!s || !s.heights || !s.biomeRgba || !s.waterSurface) return undefined;
+  return {
+    extentM: s.extentM,
+    halfM: s.halfM,
+    gridSize: s.gridSize,
+    heights: b64ToF32(s.heights),
+    biomeRgba: base64ToBytes(s.biomeRgba),
+    waterSurface: b64ToF32(s.waterSurface),
+    borderSamples: s.borderSamples,
+    borderHeightsNorth: b64ToF32(s.borderHeightsNorth),
+    borderHeightsSouth: b64ToF32(s.borderHeightsSouth),
+    borderHeightsWest: b64ToF32(s.borderHeightsWest),
+    borderHeightsEast: b64ToF32(s.borderHeightsEast),
+    impostorSites: s.impostorSites ? b64ToF32(s.impostorSites) : new Float32Array(0),
+    minElev: s.minElev,
+    maxElev: s.maxElev,
   };
 }
 
@@ -411,6 +470,7 @@ export function serializeMapPayload(meta: SavedMapMeta, data: GeneratedMapData):
       bakedTrees: serializeBakedTrees(data.bakedTrees),
       removedTreeIds: data.removedTreeIds ? data.removedTreeIds.slice() : [],
       sunnyGlades: data.sunnyGlades ? data.sunnyGlades.map((g) => ({ ...g })) : undefined,
+      outerLandscape: serializeOuterLandscape(data.outerLandscape),
       playerState: data.playerState ? { ...data.playerState } : undefined,
       preview: {
         gridSize: data.preview.gridSize,
@@ -535,6 +595,7 @@ export function deserializeMapPayload(text: string): { meta: SavedMapMeta; data:
     bakedTrees: deserializeBakedTrees(parsed.data.bakedTrees),
     removedTreeIds: Array.isArray(parsed.data.removedTreeIds) ? parsed.data.removedTreeIds : [],
     sunnyGlades: Array.isArray(parsed.data.sunnyGlades) ? parsed.data.sunnyGlades : undefined,
+    outerLandscape: deserializeOuterLandscape(parsed.data.outerLandscape),
     playerState: parsed.data.playerState ? { ...parsed.data.playerState } : undefined,
     preview,
   };

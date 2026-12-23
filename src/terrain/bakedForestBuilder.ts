@@ -3,19 +3,20 @@
  * ZERO Three.js or DOM imports.
  */
 
-import { clamp, lerp } from '../core/math';
+import { clamp } from '../core/math';
 import { fbm2D } from '../core/noise';
 import {
-  classifyForestType,
-  computeEdgeDensityFactor,
-  computeForestEdgeDistanceM,
-  estimateTemperatureAndMoisture,
+  computeBiomeScaleFactor,
+  computeBiomeSeed,
+  computeMapEcology,
   FOREST_TYPE_ALPINE,
   FOREST_TYPE_BOREAL,
   FOREST_TYPE_BROADLEAF,
   FOREST_TYPE_NONE,
   FOREST_TYPE_PINE_HEATH,
   FOREST_TYPE_RIPARIAN,
+  FOREST_TYPE_SUNNY_GLADE,
+  FOREST_WEIGHT_COUNT,
 } from '../world/biomeEcology';
 import {
   FOREST_FIELD_SIZE,
@@ -34,10 +35,10 @@ import {
   BANK_SAND,
   BIOME_FOREST,
   BIOME_GRASS,
-  BIOME_ROCK,
   BIOME_SOIL,
   BIOME_WATER,
   type BankCode,
+  type MapEcologySnapshot,
   type WaterTile,
   type WaterTileMeta,
 } from './mapTypes';
@@ -46,6 +47,7 @@ import { indexWaterTiles, sampleWaterTilesWithMargin } from './waterTiles';
 
 export interface BiomeForestInput {
   lat: number;
+  lon?: number;
   sizeM: number;
   halfM: number;
   gridSize: number;
@@ -61,23 +63,36 @@ export interface BiomeForestInput {
   bankMask: Uint8Array;
   bankWeight: Uint8Array;
   treeLineM: number;
+  /** Shared ecology snapshot produced once for 2D view, 3D preview, shader, and tree baking. */
+  ecology?: MapEcologySnapshot;
+}
+
+function speciesForForestType(fType: number, detail: number): number {
+  if (fType === FOREST_TYPE_ALPINE) return SPECIES_DWARF_PINE;
+  if (fType === FOREST_TYPE_RIPARIAN) return detail > 0.5 ? SPECIES_WILLOW : SPECIES_BIRCH;
+  if (fType === FOREST_TYPE_BOREAL) return detail > 0.80 ? SPECIES_BIRCH : SPECIES_CONIFER;
+  if (fType === FOREST_TYPE_PINE_HEATH) return detail > 0.74 ? SPECIES_BIRCH : SPECIES_PINE;
+  if (fType === FOREST_TYPE_BROADLEAF) return detail > 0.76 ? SPECIES_BIRCH : SPECIES_BROADLEAF;
+  // Mixed woods
+  return detail < 0.36
+    ? SPECIES_CONIFER
+    : detail > 0.74
+      ? SPECIES_BIRCH
+      : detail > 0.62
+        ? SPECIES_PINE
+        : SPECIES_BROADLEAF;
 }
 
 export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): ForestField {
   const n = FOREST_FIELD_SIZE;
   const total = n * n;
-  const cellM = data.sizeM / Math.max(1, n - 1);
   const density = new Uint8Array(total);
   const species = new Uint8Array(total);
   const heightScale = new Uint8Array(total);
+  const heightFactor = new Uint8Array(total);
   const shrubDensity = new Uint8Array(total);
   const forestType = new Uint8Array(total);
-  const isForest = new Uint8Array(total);
-  const elevArr = new Float32Array(total);
-  const sdfArr = new Float32Array(total);
-  const bankArr = new Uint8Array(total);
-  const absLat = Math.abs(data.lat);
-  const treeLineM = data.treeLineM;
+  const typeWeights = new Uint8Array(total * FOREST_WEIGHT_COUNT);
 
   const tileMap =
     data.waterTileMap ??
@@ -85,28 +100,49 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
       ? indexWaterTiles(data.waterTileMeta, data.waterTiles)
       : null);
 
-  const gs = data.gridSize;
-  const slopeStepCells = Math.max(1, Math.round(8 / Math.max(1, data.spacingM)));
-  const smooth01 = (e0: number, e1: number, x: number) => {
-    const t = clamp((x - e0) / Math.max(1e-5, e1 - e0), 0, 1);
-    return t * t * (3 - 2 * t);
-  };
-  const slopeArr = new Float32Array(total);
-  const northArr = new Float32Array(total);
+  // Reuse the single shared ecology snapshot when available; otherwise compute it identically here.
+  const eco =
+    data.ecology ??
+    computeMapEcology({
+      heights: data.heights,
+      gridSize: data.gridSize,
+      sizeM: data.sizeM,
+      biomeMask: data.biomeMask,
+      bankMask: data.bankMask,
+      bankWeight: data.bankWeight,
+      activeWaterSurface: data.activeWaterSurface,
+      waterSdf: data.waterSdf,
+      waterSdfSize: data.waterSdfSize,
+      lat: data.lat,
+      lon: data.lon,
+      treeLineM: data.treeLineM,
+      outSize: n,
+    });
 
-  // Pass 1: mark eligible forest cells & cache elevation/water distance/slope
+  const es = eco.size;
+  const gs = data.gridSize;
+  const treeLineM = data.treeLineM;
+  const slopeStepCells = Math.max(1, Math.round(8 / Math.max(1, data.spacingM)));
+  const seed = computeBiomeSeed(data.lat, data.lon ?? 0);
+  const scale = computeBiomeScaleFactor(data.sizeM);
+  let sum = 0;
+
   for (let z = 0; z < n; z++) {
     const wz = -data.halfM + ((z + 0.5) / n) * data.sizeM;
     const sz = Math.min(gs - 1, Math.round((z / (n - 1)) * (gs - 1)));
     const szN = Math.max(0, sz - slopeStepCells);
     const szS = Math.min(gs - 1, sz + slopeStepCells);
     const dyFineM = Math.max(1, (szS - szN) * data.spacingM);
+    const ez = Math.min(es - 1, Math.round((z / (n - 1)) * (es - 1)));
+
     for (let x = 0; x < n; x++) {
       const wx = -data.halfM + ((x + 0.5) / n) * data.sizeM;
-      const sx = Math.min(gs - 1, Math.round((x / (n - 1)) * (gs - 1)));
       const idx = z * n + x;
+      const sx = Math.min(gs - 1, Math.round((x / (n - 1)) * (gs - 1)));
       const sIdx = sz * gs + sx;
-      const b = data.biomeMask[sIdx];
+      const ex = Math.min(es - 1, Math.round((x / (n - 1)) * (es - 1)));
+      const eIdx = ez * es + ex;
+
       const wSurf = data.activeWaterSurface[sIdx];
       const elev = sampleHeightfieldWorld(data.heights, gs, data.sizeM, wx, wz);
       const sdfD =
@@ -115,206 +151,95 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
           : data.waterSdf && data.waterSdfSize >= 8
             ? sampleWaterSdfWorld(data.waterSdf, data.waterSdfSize, data.sizeM, wx, wz)
             : Infinity;
-      elevArr[idx] = elev;
-      sdfArr[idx] = sdfD;
-      bankArr[idx] = data.bankMask[sIdx];
 
       const sxW = Math.max(0, sx - slopeStepCells);
       const sxE = Math.min(gs - 1, sx + slopeStepCells);
       const dxFineM = Math.max(1, (sxE - sxW) * data.spacingM);
       const dhdx = (data.heights[sz * gs + sxE] - data.heights[sz * gs + sxW]) / dxFineM;
       const dhdz = (data.heights[szS * gs + sx] - data.heights[szN * gs + sx]) / dyFineM;
-      const gradMag = Math.hypot(dhdx, dhdz);
-      const slopeDeg = (Math.atan(gradMag) * 180) / Math.PI;
-      slopeArr[idx] = slopeDeg;
-      northArr[idx] = gradMag > 0.08 ? clamp(dhdz / Math.max(0.08, gradMag), -1, 1) : 0;
+      const slopeDeg = (Math.atan(Math.hypot(dhdx, dhdz)) * 180) / Math.PI;
 
-      // Never spawn forest cells inside water, wet beaches, steep stone cliffs, or above treeline
-      if (b === BIOME_WATER || !Number.isNaN(wSurf) || sdfD < 8.5 || elev >= treeLineM || slopeDeg >= 32) {
-        continue;
+      const b = eco.warpedBiomeMask[eIdx];
+      const fType = eco.forestTypes[eIdx];
+      const ecoEdge = eco.edgeFactor[eIdx] / 255;
+      const ecoHeight = eco.heightFactor[eIdx] / 255;
+      const ecoShrub = eco.shrubFactor[eIdx] / 255;
+      const bank = data.bankMask[sIdx] as BankCode;
+      const bw = data.bankWeight[sIdx];
+
+      // Always copy shared 6-channel weights so tree baking & undergrowth mix identically
+      const dstWOff = idx * FOREST_WEIGHT_COUNT;
+      const srcWOff = eIdx * FOREST_WEIGHT_COUNT;
+      for (let k = 0; k < FOREST_WEIGHT_COUNT; k++) {
+        typeWeights[dstWOff + k] = eco.typeWeights[srcWOff + k];
       }
-      if (b === BIOME_FOREST && data.bankWeight[sIdx] <= 95) {
-        isForest[idx] = 1;
-      }
-    }
-  }
 
-  // Pass 2: true edge-to-core distance transform (sparse edge -> thick core)
-  const edgeDistM = computeForestEdgeDistanceM(isForest, n, cellM);
-  let sum = 0;
-
-  for (let z = 0; z < n; z++) {
-    const wz = -data.halfM + ((z + 0.5) / n) * data.sizeM;
-    const sz = Math.min(gs - 1, Math.round((z / (n - 1)) * (gs - 1)));
-    for (let x = 0; x < n; x++) {
-      const wx = -data.halfM + ((x + 0.5) / n) * data.sizeM;
-      const idx = z * n + x;
-      const sx = Math.min(gs - 1, Math.round((x / (n - 1)) * (gs - 1)));
-      const sIdx = sz * gs + sx;
-      const b = data.biomeMask[sIdx];
-      const wSurf = data.activeWaterSurface[sIdx];
-      const elev = elevArr[idx];
-      const sdfD = sdfArr[idx];
-      const slopeDeg = slopeArr[idx];
-      const northFacing = northArr[idx];
-
-      if (slopeDeg >= 32) {
+      // Hard safety guards: never spawn inside water, steep cliffs, or above timberline
+      if (b === BIOME_WATER || !Number.isNaN(wSurf) || elev >= treeLineM || slopeDeg >= 32) {
         continue;
       }
 
-      if (!isForest[idx]) {
-        // Sparse riparian willow/alder fringe right behind moist river/lake banks
-        const bank = bankArr[idx] as BankCode;
-        if (
-          sdfD >= 5.2 &&
-          sdfD <= 17.5 &&
-          elev < treeLineM * 0.72 &&
-          (bank === BANK_MUD || bank === BANK_REEDS || bank === BANK_SAND)
-        ) {
-          const rn = fbm2D(wx * 0.012, wz * 0.012, 2, 6143);
-          if (rn > 0.56) {
-            const rd = clamp((rn - 0.56) * 0.85, 0.08, 0.28);
-            density[idx] = Math.round(rd * 255);
-            species[idx] = SPECIES_WILLOW;
-            forestType[idx] = FOREST_TYPE_RIPARIAN;
-            heightScale[idx] = Math.round(clamp(0.45 + rn * 0.35, 0.25, 0.85) * 255);
-            shrubDensity[idx] = Math.round(clamp(0.42 + rn * 0.32, 0.25, 0.78) * 255);
-            sum += rd;
-          }
-          continue;
-        }
-
-        // Skip wet cells, water margins, steep cliffs, and anything above timberline
-        if (b === BIOME_WATER || !Number.isNaN(wSurf) || sdfD < 8.5 || elev >= treeLineM || data.bankWeight[sIdx] > 95) {
-          continue;
-        }
-
-        const altRatio = elev / Math.max(100, treeLineM);
-        const pocket = fbm2D(wx * 0.0045, wz * 0.0045, 3, 7309);
-        const micro = fbm2D(wx * 0.015, wz * 0.015, 2, 7411);
-
-        // Gentle rocky mountain tops & ledges below treeline: patchy conifers, krummholz & mountain grass
-        if (b === BIOME_ROCK && slopeDeg < 31) {
-          const slopeEase = clamp((31 - slopeDeg) / 18, 0, 1);
-          const altEase = 1 - smooth01(0.76, 1.0, altRatio);
-          if (pocket > 0.34 && slopeDeg < 29) {
-            const fType =
-              altRatio > 0.80
-                ? FOREST_TYPE_ALPINE
-                : pocket > 0.56
-                  ? FOREST_TYPE_BOREAL
-                  : FOREST_TYPE_PINE_HEATH;
-            forestType[idx] = fType;
-            species[idx] =
-              altRatio > 0.82
-                ? SPECIES_DWARF_PINE
-                : micro > 0.58 && altRatio > 0.52
-                  ? SPECIES_CONIFER
-                  : SPECIES_PINE;
-            const d = clamp((0.16 + (pocket - 0.34) * 0.95) * slopeEase * lerp(0.45, 1.0, altEase), 0.06, 0.62);
-            density[idx] = Math.round(d * 255);
-            heightScale[idx] = Math.round(clamp((0.36 + micro * 0.38) * lerp(0.55, 1.0, altEase), 0.22, 0.86) * 255);
-            shrubDensity[idx] = Math.round(clamp((0.42 + micro * 0.34) * slopeEase, 0.22, 0.82) * 255);
-            sum += d;
-          } else if (slopeDeg < 26) {
-            // Exposed rocky slab crevices: lone wind-swept pines + alpine grass tufts
-            forestType[idx] = FOREST_TYPE_ALPINE;
-            species[idx] = altRatio > 0.72 ? SPECIES_DWARF_PINE : SPECIES_PINE;
-            const d = clamp((0.03 + micro * 0.07) * slopeEase, 0.02, 0.11);
-            density[idx] = Math.round(d * 255);
-            heightScale[idx] = Math.round(clamp(0.28 + micro * 0.30, 0.20, 0.62) * 255);
-            shrubDensity[idx] = Math.round(clamp((0.26 + micro * 0.28) * slopeEase, 0.14, 0.54) * 255);
-            sum += d;
-          }
-          continue;
-        }
-
-        // Open meadows & clearings (BIOME_GRASS / BIOME_SOIL): meadow grass, bushes & light scattered copses
-        if ((b === BIOME_GRASS || b === BIOME_SOIL) && slopeDeg < 32) {
-          const slopeEase = clamp((32 - slopeDeg) / 18, 0, 1);
-          const sp =
-            altRatio > 0.76
-              ? SPECIES_DWARF_PINE
-              : altRatio > 0.42
-                ? SPECIES_PINE
-                : micro > 0.55
-                  ? SPECIES_BIRCH
-                  : SPECIES_BROADLEAF;
-          species[idx] = sp;
-          forestType[idx] = FOREST_TYPE_NONE;
-          const d = pocket > 0.52 ? clamp((pocket - 0.52) * 0.34 * slopeEase, 0.03, 0.16) : 0.015;
-          density[idx] = Math.round(d * 255);
-          heightScale[idx] = Math.round(clamp(0.42 + micro * 0.34, 0.24, 0.80) * 255);
-          shrubDensity[idx] = Math.round(clamp((0.28 + micro * 0.34) * slopeEase, 0.20, 0.64) * 255);
-          sum += d;
-        }
+      // Sunny Glade clearing: open wildflower meadow (no canopy trees)
+      if (fType === FOREST_TYPE_SUNNY_GLADE) {
+        forestType[idx] = FOREST_TYPE_SUNNY_GLADE;
+        density[idx] = 0;
+        heightFactor[idx] = 0;
+        shrubDensity[idx] = Math.round(clamp(ecoShrub, 0.35, 0.85) * 255);
         continue;
       }
 
-      const noise = fbm2D(wx * 0.0028, wz * 0.0028, 3, 5119);
-      const detail = fbm2D(wx * 0.009, wz * 0.009, 2, 5237);
-      const edgeMult = computeEdgeDensityFactor(edgeDistM[idx], 74);
+      // Sparse riparian willow/alder fringe right behind moist river/lake banks
+      if (
+        sdfD >= 5.2 &&
+        sdfD <= 18.0 &&
+        elev < treeLineM * 0.72 &&
+        (bank === BANK_MUD || bank === BANK_REEDS || bank === BANK_SAND) &&
+        ecoEdge < 0.25
+      ) {
+        const rn = fbm2D(wx * 0.011, wz * 0.011, 2, seed + 6143);
+        if (rn > 0.54) {
+          const rd = clamp((rn - 0.54) * 0.85, 0.07, 0.26);
+          density[idx] = Math.round(rd * 255);
+          species[idx] = SPECIES_WILLOW;
+          forestType[idx] = FOREST_TYPE_RIPARIAN;
+          heightScale[idx] = Math.round(clamp(0.45 + rn * 0.35, 0.25, 0.85) * 255);
+          heightFactor[idx] = Math.round(clamp(0.55 + rn * 0.35, 0.40, 0.90) * 255);
+          shrubDensity[idx] = Math.round(clamp(0.44 + rn * 0.32, 0.25, 0.80) * 255);
+          sum += rd;
+          continue;
+        }
+      }
+
+      // Keep dry beaches and very close water margins tree-free
+      if (sdfD < 8.5 || bw > 95) {
+        continue;
+      }
+
+      const detail = fbm2D(wx * (0.0065 / Math.max(0.35, scale)), wz * (0.0065 / Math.max(0.35, scale)), 2, seed + 5237);
+      const standNoise = fbm2D(wx * (0.0024 / Math.max(0.35, scale)), wz * (0.0024 / Math.max(0.35, scale)), 3, seed + 5119);
       const slopeEase = slopeDeg > 24 ? clamp((32 - slopeDeg) / 8, 0, 1) : 1;
-      // Core reaches 0.72..0.96, edge stays open at ~0.12..0.24, tapering off before steep cliffs
-      const rawD = clamp(0.68 + noise * 0.28 + (detail - 0.5) * 0.14, 0.45, 0.98);
-      const d = clamp(rawD * edgeMult * slopeEase, 0, 0.98);
-      if (d < 0.02) {
-        continue;
-      }
-      density[idx] = Math.round(d * 255);
 
-      // Undergrowth is richer inside mature forest cores and along shrubby forest edges
-      const shrub =
-        (edgeMult > 0.45
-          ? clamp(0.50 + edgeMult * 0.42 + (detail - 0.5) * 0.22, 0.35, 0.95)
-          : clamp(0.36 + (1 - edgeMult) * 0.28 + (detail - 0.5) * 0.2, 0.22, 0.74)) * slopeEase;
-      shrubDensity[idx] = Math.round(shrub * 255);
-
-      const altRatio = elev / Math.max(100, treeLineM);
-      const climate = estimateTemperatureAndMoisture({
-        absLat,
-        altRatio,
-        northFacing,
-        waterDistM: sdfD,
-        slopeDeg,
-        noise,
-      });
-      const fType = classifyForestType({
-        tempNorm: climate.tempNorm,
-        moistureNorm: climate.moistureNorm,
-        altRatio,
-        waterDistM: sdfD,
-        noise,
-        bankType: bankArr[idx] as BankCode,
-      });
-      forestType[idx] = fType;
-
-      if (fType === FOREST_TYPE_ALPINE) {
-        species[idx] = SPECIES_DWARF_PINE;
-      } else if (fType === FOREST_TYPE_RIPARIAN) {
-        species[idx] = detail > 0.5 ? SPECIES_WILLOW : SPECIES_BIRCH;
-      } else if (fType === FOREST_TYPE_BOREAL) {
-        species[idx] = detail > 0.80 ? SPECIES_BIRCH : SPECIES_CONIFER;
-      } else if (fType === FOREST_TYPE_PINE_HEATH) {
-        species[idx] = detail > 0.74 ? SPECIES_BIRCH : SPECIES_PINE;
-      } else if (fType === FOREST_TYPE_BROADLEAF) {
-        species[idx] = detail > 0.76 ? SPECIES_BIRCH : SPECIES_BROADLEAF;
-      } else {
-        // Mixed forest
+      if (b === BIOME_FOREST || ecoEdge >= 0.01) {
+        const coreVar = b === BIOME_FOREST ? clamp(0.72 + standNoise * 0.26 + (detail - 0.5) * 0.14, 0.52, 0.98) : 1.0;
+        const d = clamp(ecoEdge * coreVar * slopeEase, 0, 0.98);
+        density[idx] = Math.round(d * 255);
+        forestType[idx] = fType;
         species[idx] =
-          detail < 0.36
-            ? SPECIES_CONIFER
-            : detail > 0.74
-              ? SPECIES_BIRCH
-              : detail > 0.62
-                ? SPECIES_PINE
-                : SPECIES_BROADLEAF;
-      }
+          fType === FOREST_TYPE_NONE
+            ? (elev / Math.max(100, treeLineM) > 0.72 ? SPECIES_DWARF_PINE : detail > 0.5 ? SPECIES_BIRCH : SPECIES_BROADLEAF)
+            : speciesForForestType(fType, detail);
 
-      // Tallest trees grow deeper inside fertile cores; edge trees are younger/shorter
-      const edgeH = 0.65 + edgeMult * 0.35;
-      heightScale[idx] = Math.round(clamp((0.46 + noise * 0.44) * edgeH, 0.22, 0.96) * 255);
-      sum += d;
+        // Mature height variation in cores; sapling-height scaling flows strictly from ecoHeight!
+        const baseVar = b === BIOME_FOREST ? 0.56 + standNoise * 0.42 : 0.48 + standNoise * 0.38;
+        heightScale[idx] = Math.round(clamp(baseVar, 0.30, 1.0) * 255);
+        heightFactor[idx] = Math.round(clamp(ecoHeight, 0.16, 1.0) * 255);
+        shrubDensity[idx] = Math.round(clamp(ecoShrub * slopeEase + (detail - 0.5) * 0.14, 0.12, 0.95) * 255);
+        sum += d;
+      } else if (b === BIOME_GRASS || b === BIOME_SOIL) {
+        // Open meadow ground: keep grass/shrubs lively even where trees are absent
+        shrubDensity[idx] = Math.round(clamp(Math.max(0.20, ecoShrub) * slopeEase, 0.16, 0.62) * 255);
+        heightFactor[idx] = Math.round(clamp(ecoHeight, 0.18, 0.75) * 255);
+      }
     }
   }
 
@@ -324,8 +249,10 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
     density,
     species,
     heightScale,
+    heightFactor,
     shrubDensity,
     forestType,
+    typeWeights,
     coverage: sum / total,
   };
 }

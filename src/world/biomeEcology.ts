@@ -3,8 +3,8 @@
  * and safe player spawn helpers. ZERO Three.js or DOM imports.
  */
 
-import { clamp, lerp } from '../core/math';
-import { fbm2D } from '../core/noise';
+import { clamp, lerp, smoothstep } from '../core/math';
+import { fbm2D, hash1D } from '../core/noise';
 import {
   BANK_GRAVEL,
   BANK_MUD,
@@ -16,8 +16,10 @@ import {
   BIOME_SAND,
   BIOME_SOIL,
   BIOME_WATER,
+  type BakedSunnyGladeSite,
   type BankCode,
   type BiomeCode,
+  type MapEcologySnapshot,
 } from '../terrain/mapTypes';
 
 export const FOREST_TYPE_NONE = 0;
@@ -130,6 +132,113 @@ export const BIOME_VIEW_LEGEND: readonly BiomeLegendItem[] = [
   { label: 'Sand / Dry Ground', rgb: [204, 188, 138] },
 ];
 
+/** Ordered list of forest types encoded inside the 6-channel typeWeights array. */
+export const FOREST_WEIGHT_TYPES: readonly ForestTypeCode[] = [
+  FOREST_TYPE_BOREAL,
+  FOREST_TYPE_PINE_HEATH,
+  FOREST_TYPE_MIXED,
+  FOREST_TYPE_BROADLEAF,
+  FOREST_TYPE_ALPINE,
+  FOREST_TYPE_RIPARIAN,
+];
+export const FOREST_WEIGHT_COUNT = 6;
+
+/**
+ * Normalized ground-floor tint RGB (centered near 1.0) per forest type so ground colours
+ * and undergrowth blend over the exact same 100-200 m zones as the trees.
+ */
+export const FOREST_TYPE_GROUND_TINTS: Readonly<Record<ForestTypeCode, readonly [number, number, number]>> = {
+  [FOREST_TYPE_NONE]: [1.0, 1.0, 1.0],
+  [FOREST_TYPE_BOREAL]: [0.76, 0.90, 0.78],     // cool mossy spruce floor
+  [FOREST_TYPE_PINE_HEATH]: [1.14, 0.98, 0.72], // dry sandy pine-needle heath
+  [FOREST_TYPE_MIXED]: [0.95, 1.00, 0.86],      // rich mixed humus
+  [FOREST_TYPE_BROADLEAF]: [1.12, 1.02, 0.74],  // warm golden leaf litter
+  [FOREST_TYPE_ALPINE]: [0.84, 0.92, 0.88],     // pale lichen & alpine moss
+  [FOREST_TYPE_RIPARIAN]: [0.84, 1.06, 0.76],   // lush damp riverbank greens
+  [FOREST_TYPE_SUNNY_GLADE]: [1.18, 1.22, 0.78],
+};
+
+/** Deterministic integer seed derived from map coordinates. */
+export function computeBiomeSeed(lat: number, lon: number): number {
+  const a = Math.round(lat * 10000) | 0;
+  const b = Math.round(lon * 10000) | 0;
+  let h = (Math.imul(a, 374761393) + Math.imul(b, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+/**
+ * Smooth spatial scale factor for biome sizing:
+ * - 1.0 on 4-7 km maps (regions 400-1500 m, meadows 150-600 m, edges 60-180 m, glades 80-220 m)
+ * - Scales down gracefully on 1-2 km maps (~0.38 at 1 km, ~0.56 at 2 km).
+ */
+export function computeBiomeScaleFactor(sizeM: number): number {
+  return clamp(sizeM / 3600, 0.36, 1.0);
+}
+
+/** Two-stage domain-warped FBM in [0, 1] for organic bays, fingers, and non-linear borders. */
+export function domainWarpedFbm(
+  x: number,
+  z: number,
+  freq: number,
+  warpAmpM: number,
+  seed: number,
+  octaves = 3,
+): number {
+  const wf = freq * 1.15;
+  const wx = x + (fbm2D(x * wf, z * wf, 2, seed + 17) - 0.5) * 2.0 * warpAmpM;
+  const wz = z + (fbm2D(x * wf + 19.3, z * wf - 11.7, 2, seed + 53) - 0.5) * 2.0 * warpAmpM;
+  return fbm2D(wx * freq, wz * freq, octaves, seed);
+}
+
+/**
+ * Irregular domain-warped normalized distance for a Sunny Glade site.
+ * < 1.0 inside clearing, ~1.0..1.45 framing rim.
+ */
+export function computeIrregularGladeNormDist(
+  wx: number,
+  wz: number,
+  site: BakedSunnyGladeSite,
+): number {
+  const dx = wx - site.cx;
+  const dz = wz - site.cz;
+  const ca = Math.cos(site.angle);
+  const sa = Math.sin(site.angle);
+  const lx = dx * ca + dz * sa;
+  const lz = (-dx * sa + dz * ca) / Math.max(0.65, site.aspect);
+  const r = Math.hypot(lx, lz);
+  if (r < 1e-4) return 0;
+
+  // Domain-warped polar/cartesian modulation gives coves, bays, and tongues with zero circular stamp feel
+  const seed = 9500 + (site.id * 97) | 0;
+  const theta = Math.atan2(lz, lx);
+  const warpX = lx * 0.0085 + site.id * 3.1;
+  const warpZ = lz * 0.0085 - site.id * 2.3;
+  const nWarp = fbm2D(warpX, warpZ, 2, seed);
+  const lobe =
+    0.10 * Math.sin(theta * 3.0 + site.id * 1.7) +
+    0.07 * Math.cos(theta * 5.0 - site.id * 2.9) +
+    0.04 * Math.sin(theta * 7.0 + site.id * 0.9);
+  const wobble = clamp(1.0 + lobe + (nWarp - 0.5) * 0.34, 0.72, 1.32);
+  return r / Math.max(12, site.radiusM * wobble);
+}
+
+/**
+ * Variable forest-edge transition width (60-180 m at full scale, scaled for 1-2 km maps),
+ * varying smoothly along the forest perimeter from domain-warped seed noise.
+ */
+export function computeVariableEdgeWidthM(
+  wx: number,
+  wz: number,
+  scale = 1.0,
+  seed = 4109,
+): number {
+  const n = domainWarpedFbm(wx, wz, 0.0018 / Math.max(0.35, scale), 95 * scale, seed + 311, 2);
+  // Gently expand variance across [0..1] so real borders sweep between 60 m and 180 m
+  const t = clamp(smoothstep(0.22, 0.78, n), 0, 1);
+  return lerp(60, 180, t) * scale;
+}
+
 /**
  * Smooth edge-to-core multiplier for forest canopy density.
  * Outer forest edge sits sparse (~0.16) so players can weave through openings,
@@ -141,6 +250,86 @@ export function computeEdgeDensityFactor(distToEdgeM: number, fullCoreDistM = 68
   // Smoothstep blend + gentle sparse floor so immediate edge cells still spawn scattered trees
   const s = t * t * (3 - 2 * t);
   return lerp(0.16, 1.0, s);
+}
+
+export interface ForestEdgeProfile {
+  /** 0..1 canopy density multiplier (fades inside forest and trails into lone/grouped meadow trees). */
+  densityFactor: number;
+  /** 0..1 tree height/age multiplier (1.0 mature core -> short saplings at edge & apron). */
+  heightFactor: number;
+  /** 0..1 shrub & undergrowth intensity (peaks along edge skirt & sapling belt). */
+  shrubFactor: number;
+  /** True when outside the core forest boundary (outer sapling/shrub/lone-tree apron). */
+  isApron: boolean;
+}
+
+/**
+ * Computes paired density, tree height/age, and shrub factors from a SIGNED distance
+ * to the forest edge (>0 inside forest core, <0 outside in the meadow apron).
+ */
+export function computeForestEdgeProfile(
+  signedDistM: number,
+  edgeWidthM: number,
+  groupNoise01 = 0.5,
+  scale = 1.0,
+): ForestEdgeProfile {
+  const w = Math.max(14, edgeWidthM);
+
+  if (signedDistM >= w) {
+    // Mature deep core
+    return { densityFactor: 1.0, heightFactor: 1.0, shrubFactor: 0.72, isApron: false };
+  }
+
+  if (signedDistM >= 0) {
+    // Inner transition zone (60-180 m wide at full scale):
+    // density drops smoothly, spacing grows, trees become shorter & younger, shrubs thicken outward.
+    const t = clamp(signedDistM / w, 0, 1);
+    const s = t * t * (3 - 2 * t);
+    const densityFactor = lerp(0.14, 1.0, Math.pow(s, 1.15));
+    const heightFactor = lerp(0.28, 1.0, smoothstep(0.0, 0.90, t));
+    const shrubFactor = lerp(0.88, 0.60, t);
+    return { densityFactor, heightFactor, shrubFactor, isApron: false };
+  }
+
+  // Outer apron beyond the core forest edge: saplings & shrubs fading into lone trees & small groups
+  const distOut = -signedDistM;
+  const apronMaxM = Math.max(22 * scale, w * 0.62);
+  if (distOut >= apronMaxM) {
+    // Far open meadow: rare lone tree or small seed-driven copse
+    if (groupNoise01 > 0.74) {
+      const gT = smoothstep(0.74, 0.92, groupNoise01);
+      return {
+        densityFactor: lerp(0.03, 0.14, gT),
+        heightFactor: lerp(0.42, 0.74, gT),
+        shrubFactor: lerp(0.32, 0.58, gT),
+        isApron: true,
+      };
+    }
+    return { densityFactor: 0, heightFactor: 0.25, shrubFactor: 0.24, isApron: true };
+  }
+
+  const a = 1.0 - distOut / apronMaxM; // 1 at edge, 0 at end of apron
+  if (a > 0.48) {
+    // Saplings & dense shrubs hugging the warped forest edge
+    const st = (a - 0.48) / 0.52;
+    return {
+      densityFactor: lerp(0.032, 0.13, st * st),
+      heightFactor: lerp(0.16, 0.30, st),
+      shrubFactor: lerp(0.46, 0.84, st),
+      isApron: true,
+    };
+  }
+
+  // Outer scattered lone trees and small groups in the grass
+  const ot = a / 0.48;
+  const copseBoost = smoothstep(0.58, 0.84, groupNoise01);
+  const loneBase = 0.008 + 0.024 * ot * ot;
+  return {
+    densityFactor: clamp(loneBase + copseBoost * 0.13 * (0.45 + 0.55 * ot), 0, 0.18),
+    heightFactor: lerp(0.24, 0.54, copseBoost * 0.65 + (1 - ot) * 0.25),
+    shrubFactor: lerp(0.24, 0.52, ot * 0.6 + copseBoost * 0.4),
+    isApron: true,
+  };
 }
 
 /**
@@ -225,6 +414,165 @@ export function computeForestEdgeDistanceM(
     if (dist[i] > maxReasonable) dist[i] = maxReasonable;
   }
   return dist;
+}
+
+/**
+ * Signed chamfer distance in metres to the forest edge:
+ * > 0 inside forest cells, < 0 outside in open ground/meadow apron.
+ */
+export function computeSignedForestEdgeDistanceM(
+  isForest: Uint8Array,
+  size: number,
+  cellM: number,
+): Float32Array {
+  const inside = computeForestEdgeDistanceM(isForest, size, cellM);
+  const invMask = new Uint8Array(isForest.length);
+  for (let i = 0; i < isForest.length; i++) {
+    invMask[i] = isForest[i] > 0 ? 0 : 1;
+  }
+  const outside = computeForestEdgeDistanceM(invMask, size, cellM);
+  const signed = new Float32Array(isForest.length);
+  for (let i = 0; i < isForest.length; i++) {
+    signed[i] = isForest[i] > 0 ? inside[i] : -outside[i];
+  }
+  return signed;
+}
+
+/**
+ * Removes tiny non-water biome patches smaller than minPatchAreaM2 (default ~150 m diameter)
+ * by merging each into its most frequent touching non-water biome neighbour.
+ * Protected cells (e.g. narrow riverbank/shore strips) are never merged away.
+ */
+export function removeSmallBiomePatches(
+  biomeMask: Uint8Array,
+  size: number,
+  cellM: number,
+  minPatchAreaM2: number,
+  protectedMask?: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  const total = size * size;
+  const out = new Uint8Array(biomeMask);
+  const minCells = Math.max(2, Math.round(minPatchAreaM2 / Math.max(1, cellM * cellM)));
+  if (minCells <= 2) return out;
+
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  const neighborCounts = new Int32Array(8);
+  const component: number[] = [];
+
+  for (let start = 0; start < total; start++) {
+    if (visited[start]) continue;
+    const code = out[start];
+    if (code === BIOME_WATER) {
+      visited[start] = 1;
+      continue;
+    }
+
+    let head = 0;
+    let tail = 0;
+    let touchesProtected = false;
+    component.length = 0;
+    neighborCounts.fill(0);
+
+    visited[start] = 1;
+    queue[tail++] = start;
+
+    while (head < tail) {
+      const idx = queue[head++];
+      component.push(idx);
+      if (protectedMask && protectedMask[idx]) touchesProtected = true;
+
+      const x = idx % size;
+      const z = (idx / size) | 0;
+
+      const tryNb = (ni: number) => {
+        const nc = out[ni];
+        if (nc === code) {
+          if (!visited[ni]) {
+            visited[ni] = 1;
+            queue[tail++] = ni;
+          }
+        } else if (nc !== BIOME_WATER && nc > 0) {
+          neighborCounts[nc]++;
+        }
+      };
+
+      if (x > 0) tryNb(idx - 1);
+      if (x + 1 < size) tryNb(idx + 1);
+      if (z > 0) tryNb(idx - size);
+      if (z + 1 < size) tryNb(idx + size);
+    }
+
+    if (component.length < minCells && !touchesProtected) {
+      let bestCode = 0;
+      let bestCnt = 0;
+      for (let c = 1; c <= 5; c++) {
+        if (neighborCounts[c] > bestCnt) {
+          bestCnt = neighborCounts[c];
+          bestCode = c;
+        }
+      }
+      if (bestCode > 0) {
+        for (let k = 0; k < component.length; k++) {
+          out[component[k]] = bestCode;
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Gently bends biome borders using 2-octave domain-warped noise so satellite-derived outlines
+ * form organic bays and fingers with no straight grid steps, while keeping macro shapes recognisable
+ * and NEVER moving water or protected riverbank pixels.
+ */
+export function warpBiomeMaskBorders(
+  biomeMask: Uint8Array,
+  size: number,
+  sizeM: number,
+  scale: number,
+  seed: number,
+  protectedMask?: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  const total = size * size;
+  const out = new Uint8Array(total);
+  const cellM = sizeM / Math.max(1, size - 1);
+  // Subtle warp amplitude: strong enough to eliminate grid stairsteps & add bays/fingers
+  // even on coarser grids while keeping real satellite forest silhouettes clearly recognisable.
+  const warpAmpM = Math.min(72, Math.max(36 * scale, cellM * 1.35));
+  const warpFreq = 0.0028 / Math.max(0.35, scale);
+  const half = sizeM * 0.5;
+
+  for (let z = 0; z < size; z++) {
+    const wz = -half + (z / Math.max(1, size - 1)) * sizeM;
+    const row = z * size;
+    for (let x = 0; x < size; x++) {
+      const idx = row + x;
+      const cur = biomeMask[idx];
+      if (cur === BIOME_WATER || (protectedMask && protectedMask[idx])) {
+        out[idx] = cur;
+        continue;
+      }
+
+      const wx = -half + (x / Math.max(1, size - 1)) * sizeM;
+      const dxM = (domainWarpedFbm(wx, wz, warpFreq, 42 * scale, seed + 701, 2) - 0.5) * 2.0 * warpAmpM;
+      const dzM = (domainWarpedFbm(wx + 211.7, wz - 149.3, warpFreq, 42 * scale, seed + 739, 2) - 0.5) * 2.0 * warpAmpM;
+
+      const sx = clamp(Math.round(x + dxM / cellM), 0, size - 1);
+      const sz = clamp(Math.round(z + dzM / cellM), 0, size - 1);
+      const sIdx = sz * size + sx;
+      const sampled = biomeMask[sIdx];
+      if (sampled === BIOME_WATER || (protectedMask && protectedMask[sIdx])) {
+        out[idx] = cur;
+      } else {
+        out[idx] = sampled;
+      }
+    }
+  }
+
+  return out;
 }
 
 export interface ClimateEstimateInput {
@@ -321,6 +669,161 @@ export function classifyForestType(input: ClassifyForestInput): ForestTypeCode {
 }
 
 /**
+ * Computes continuous normalized weights across the 6 forest types:
+ * [BOREAL, PINE_HEATH, MIXED, BROADLEAF, ALPINE, RIPARIAN]
+ * Overlaps smoothly across ~100-200 m transition zones instead of flipping abruptly.
+ */
+export function computeForestTypeWeights(
+  input: ClassifyForestInput,
+  outWeights?: Float32Array,
+): Float32Array {
+  const w = outWeights ?? new Float32Array(FOREST_WEIGHT_COUNT);
+  const { tempNorm, moistureNorm, altRatio, noise, bankType } = input;
+  const wDist = input.waterDistM ?? 999;
+
+  // Smooth overlapping climate/altitude envelopes (~100-200 m wide in world space)
+  const wAlpine = smoothstep(0.73, 0.89, altRatio);
+  const wBorealAlt = smoothstep(0.50, 0.68, altRatio);
+  const wBorealTemp = 1.0 - smoothstep(0.24, 0.44, tempNorm);
+  const wBoreal = Math.max(wBorealAlt, wBorealTemp) * (1.0 - wAlpine * 0.82);
+
+  const dryMask = 1.0 - smoothstep(0.24, 0.46, moistureNorm);
+  const warmEnoughForHeath = smoothstep(0.26, 0.44, tempNorm);
+  const wPineHeath = dryMask * warmEnoughForHeath * (1.0 - wAlpine * 0.9);
+
+  const broadTemp = smoothstep(0.42, 0.62, tempNorm);
+  const broadMoist = smoothstep(0.36, 0.56, moistureNorm);
+  const broadMacro = smoothstep(0.30, 0.60, noise);
+  const wBroadleaf = broadTemp * broadMoist * (0.45 + 0.55 * broadMacro) * (1.0 - wAlpine) * (1.0 - wBorealAlt * 0.85);
+
+  const bankWetBonus = bankType === BANK_MUD || bankType === BANK_REEDS ? 1.0 : moistureNorm > 0.52 ? 0.72 : 0.35;
+  const wRiparian =
+    altRatio < 0.74
+      ? (1.0 - smoothstep(6, 38, wDist)) * bankWetBonus * (1.0 - wAlpine)
+      : 0;
+
+  // Mixed forest fills the broad natural bridge between conifers & broadleaf
+  const midTemp = smoothstep(0.26, 0.46, tempNorm) * (1.0 - smoothstep(0.68, 0.90, tempNorm));
+  const midMoist = smoothstep(0.26, 0.46, moistureNorm);
+  const wMixed = Math.max(0.08, midTemp * midMoist * (1.0 - Math.max(wAlpine, wBorealAlt * 0.75)) * 0.95);
+
+  w[0] = Math.max(0, wBoreal);
+  w[1] = Math.max(0, wPineHeath);
+  w[2] = Math.max(0, wMixed);
+  w[3] = Math.max(0, wBroadleaf);
+  w[4] = Math.max(0, wAlpine);
+  w[5] = Math.max(0, wRiparian);
+
+  const sum = w[0] + w[1] + w[2] + w[3] + w[4] + w[5];
+  if (sum > 1e-5) {
+    const inv = 1 / sum;
+    for (let i = 0; i < FOREST_WEIGHT_COUNT; i++) w[i] *= inv;
+  } else {
+    w[2] = 1.0; // default mixed
+  }
+  return w;
+}
+
+/** Returns the dominant ForestTypeCode from a 6-channel weight vector. */
+export function getDominantForestType(weights: ArrayLike<number>): ForestTypeCode {
+  let bestIdx = 2;
+  let bestW = -1;
+  for (let i = 0; i < FOREST_WEIGHT_COUNT; i++) {
+    if (weights[i] > bestW) {
+      bestW = weights[i];
+      bestIdx = i;
+    }
+  }
+  return FOREST_WEIGHT_TYPES[bestIdx] ?? FOREST_TYPE_MIXED;
+}
+
+/** Deterministically samples a ForestTypeCode from normalized 6-channel weights using roll01 in [0, 1). */
+export function pickWeightedForestType(weights: ArrayLike<number>, roll01: number): ForestTypeCode {
+  let total = 0;
+  for (let i = 0; i < FOREST_WEIGHT_COUNT; i++) total += weights[i];
+  if (total <= 1e-5) return FOREST_TYPE_MIXED;
+  let target = clamp(roll01, 0, 0.999999) * total;
+  for (let i = 0; i < FOREST_WEIGHT_COUNT; i++) {
+    target -= weights[i];
+    if (target <= 0) return FOREST_WEIGHT_TYPES[i];
+  }
+  return FOREST_TYPE_MIXED;
+}
+
+/** Computes blended RGB ground-floor tint [0..1] from normalized 6-channel forest-type weights. */
+export function computeBlendedForestGroundTint(
+  weights: ArrayLike<number>,
+  out?: [number, number, number],
+): [number, number, number] {
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let sum = 0;
+  for (let i = 0; i < FOREST_WEIGHT_COUNT; i++) {
+    const wi = weights[i];
+    if (wi <= 0) continue;
+    const t = FOREST_TYPE_GROUND_TINTS[FOREST_WEIGHT_TYPES[i]];
+    r += t[0] * wi;
+    g += t[1] * wi;
+    b += t[2] * wi;
+    sum += wi;
+  }
+  const res = out ?? [1, 1, 1];
+  if (sum > 1e-5) {
+    const inv = 1 / sum;
+    res[0] = r * inv;
+    res[1] = g * inv;
+    res[2] = b * inv;
+  } else {
+    res[0] = 1;
+    res[1] = 1;
+    res[2] = 1;
+  }
+  return res;
+}
+
+/** Computes blended preview RGB color from normalized 6-channel forest-type weights & edge factor. */
+export function computeBlendedForestViewRgb(
+  weights: ArrayLike<number>,
+  edgeFactor01: number,
+): [number, number, number] {
+  const t = clamp(edgeFactor01, 0, 1);
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let sum = 0;
+  for (let i = 0; i < FOREST_WEIGHT_COUNT; i++) {
+    const wi = weights[i];
+    if (wi <= 0.001) continue;
+    const meta = FOREST_TYPE_META[FOREST_WEIGHT_TYPES[i]];
+    let mr: number;
+    let mg: number;
+    let mb: number;
+    if (t < 0.5) {
+      const k = t * 2;
+      mr = lerp(meta.edgeRgb[0], meta.rgb[0], k);
+      mg = lerp(meta.edgeRgb[1], meta.rgb[1], k);
+      mb = lerp(meta.edgeRgb[2], meta.rgb[2], k);
+    } else {
+      const k = (t - 0.5) * 2;
+      mr = lerp(meta.rgb[0], meta.coreRgb[0], k);
+      mg = lerp(meta.rgb[1], meta.coreRgb[1], k);
+      mb = lerp(meta.rgb[2], meta.coreRgb[2], k);
+    }
+    r += mr * wi;
+    g += mg * wi;
+    b += mb * wi;
+    sum += wi;
+  }
+  if (sum > 1e-5) {
+    const inv = 1 / sum;
+    return [Math.round(r * inv), Math.round(g * inv), Math.round(b * inv)];
+  }
+  const m = FOREST_TYPE_META[FOREST_TYPE_MIXED];
+  return [m.rgb[0], m.rgb[1], m.rgb[2]];
+}
+
+/**
  * Computes the Biome View RGB color for a single cell (shared between 2D editor and 3D preview).
  */
 export function getBiomeViewColor(
@@ -382,15 +885,16 @@ export function getBiomeViewColor(
   return [130, 146, 92];
 }
 
-export interface PreviewEcologyResult {
-  size: number;
-  forestTypes: Uint8Array;
-  edgeFactor: Uint8Array; // 0..255
-}
+export interface PreviewEcologyResult extends MapEcologySnapshot {}
 
 /**
- * Lightweight preview ecology pass computed directly from MapPreviewData / GeneratedMapData
- * so the Map Generator Biome View matches gameplay forest types and edge-to-core density 1:1.
+ * Single unified biome & ecology builder shared by 2D Biome View, 3D Preview,
+ * ground terrain shader, undergrowth, and deterministic tree baking.
+ * - Cleans tiny patches < ~150 m (narrow riverbank strips excepted)
+ * - Bends borders gently with domain-warped noise (water & banks never move)
+ * - Macro forest-type regions ~400-1500 m, meadows ~150-600 m, seed-varied
+ * - Continuous 6-type forest weights overlapping over ~100-200 m
+ * - Signed edge distance + variable 60-180 m edge width -> paired density, height/sapling & shrub factors
  */
 export function computeMapEcology(opts: {
   heights: Float32Array;
@@ -403,22 +907,41 @@ export function computeMapEcology(opts: {
   waterSdf?: Float32Array;
   waterSdfSize?: number;
   lat: number;
+  lon?: number;
   treeLineM: number;
   outSize?: number;
+  sunnyGlades?: ReadonlyArray<BakedSunnyGladeSite>;
 }): PreviewEcologyResult {
   const { heights, gridSize, sizeM, biomeMask, bankMask, bankWeight, activeWaterSurface, lat, treeLineM } = opts;
   const n = opts.outSize ?? Math.min(128, gridSize);
   const total = n * n;
   const cellM = sizeM / Math.max(1, n - 1);
-  const isForest = new Uint8Array(total);
+  const half = sizeM * 0.5;
+  const absLat = Math.abs(lat);
+  const seed = computeBiomeSeed(lat, opts.lon ?? 0);
+  const scale = computeBiomeScaleFactor(sizeM);
+
+  // Seed-varied macro region wavelengths (400-1500 m at full scale, scaled down for 1-2 km maps)
+  const regionWaveM = lerp(520, 1380, hash1D(seed, 5101)) * scale;
+  const subRegionWaveM = lerp(380, 760, hash1D(seed, 5113)) * scale;
+  const regionFreq = 1.0 / Math.max(120, regionWaveM);
+  const subRegionFreq = 1.0 / Math.max(100, subRegionWaveM);
+  const regionWarpAmpM = lerp(110, 260, hash1D(seed, 5129)) * scale;
+
+  // Seed-varied meadow/clearing wavelength (150-600 m at full scale)
+  const meadowWaveM = lerp(210, 540, hash1D(seed, 5201)) * scale;
+  const meadowFreq = 1.0 / Math.max(60, meadowWaveM);
+
+  // Small-patch merge threshold (~150 m diameter at full scale, scaled down on 1-2 km maps)
+  const minPatchDiameterM = 150 * scale;
+  const minPatchAreaM2 = Math.PI * (minPatchDiameterM * 0.5) * (minPatchDiameterM * 0.5);
+
   const elevArr = new Float32Array(total);
   const bankArr = new Uint8Array(total);
-  const waterDistArr = new Float32Array(total);
-  const absLat = Math.abs(lat);
-  const half = sizeM * 0.5;
-
-  const slopeArr = new Float32Array(total);
-  const northArr = new Float32Array(total);
+  const bankWArr = new Uint8Array(total);
+  const isWaterArr = new Uint8Array(total);
+  const rawBiome = new Uint8Array(total);
+  const protectedMask = new Uint8Array(total);
 
   for (let z = 0; z < n; z++) {
     const sz = Math.min(gridSize - 1, Math.round((z / Math.max(1, n - 1)) * (gridSize - 1)));
@@ -432,49 +955,21 @@ export function computeMapEcology(opts: {
       const isWater = b === BIOME_WATER || !Number.isNaN(wSurf);
       elevArr[i] = heights[si];
       bankArr[i] = bankMask[si];
-      waterDistArr[i] = isWater ? 0 : bankWeight[si] > 100 ? 6 : 999;
-    }
-  }
-
-  for (let z = 0; z < n; z++) {
-    const pzN = Math.max(0, z - 1);
-    const pzS = Math.min(n - 1, z + 1);
-    const dyM = Math.max(1, (pzS - pzN) * cellM);
-    const sz = Math.min(gridSize - 1, Math.round((z / Math.max(1, n - 1)) * (gridSize - 1)));
-    const rowS = sz * gridSize;
-    for (let x = 0; x < n; x++) {
-      const i = z * n + x;
-      const sx = Math.min(gridSize - 1, Math.round((x / Math.max(1, n - 1)) * (gridSize - 1)));
-      const si = rowS + sx;
-      const b = biomeMask[si];
-      const pxW = Math.max(0, x - 1);
-      const pxE = Math.min(n - 1, x + 1);
-      const dxM = Math.max(1, (pxE - pxW) * cellM);
-      const dhdx = (elevArr[z * n + pxE] - elevArr[z * n + pxW]) / dxM;
-      const dhdz = (elevArr[pzS * n + x] - elevArr[pzN * n + x]) / dyM;
-      const gradMag = Math.hypot(dhdx, dhdz);
-      const slopeDeg = (Math.atan(gradMag) * 180) / Math.PI;
-      slopeArr[i] = slopeDeg;
-      northArr[i] = gradMag > 0.08 ? clamp(dhdz / Math.max(0.08, gradMag), -1, 1) : 0;
-
-      if (
-        b === BIOME_FOREST &&
-        waterDistArr[i] > 0 &&
-        bankWeight[si] <= 90 &&
-        elevArr[i] < treeLineM &&
-        slopeDeg < 32
-      ) {
-        isForest[i] = 1;
+      bankWArr[i] = bankWeight[si];
+      isWaterArr[i] = isWater ? 1 : 0;
+      rawBiome[i] = isWater ? BIOME_WATER : b;
+      if (isWater || bankWeight[si] > 60) {
+        protectedMask[i] = 1;
       }
     }
   }
 
-  // Compute approximate distance to nearest water cell in meters (cheap chamfer over isWater)
+  // Approximate distance to nearest water cell in metres (never modifies water)
   const wDist = new Float32Array(total);
   const INF = 1e6;
   const diag = cellM * 1.41421356;
   for (let i = 0; i < total; i++) {
-    wDist[i] = waterDistArr[i] === 0 ? 0 : INF;
+    wDist[i] = isWaterArr[i] ? 0 : INF;
   }
   for (let z = 0; z < n; z++) {
     const row = z * n;
@@ -507,69 +1002,234 @@ export function computeMapEcology(opts: {
     }
   }
 
-  const edgeDistM = computeForestEdgeDistanceM(isForest, n, cellM);
+  // Protect narrow riverbank/shoreline strips from small-patch merging & warping
+  const riverProtectDist = 20 * scale;
+  for (let i = 0; i < total; i++) {
+    if (wDist[i] <= riverProtectDist) protectedMask[i] = 1;
+  }
+
+  // 1. Merge tiny biome speckles (<~150 m across) while preserving riverbanks & macro satellite shapes
+  const cleanedBiome = removeSmallBiomePatches(rawBiome, n, cellM, minPatchAreaM2, protectedMask);
+  // 2. Domain-warp borders for organic bays & fingers without straight grid steps
+  const warpedBiomeMask = warpBiomeMaskBorders(cleanedBiome, n, sizeM, scale, seed, protectedMask);
+
+  const slopeArr = new Float32Array(total);
+  const northArr = new Float32Array(total);
+  const isForest = new Uint8Array(total);
+  const glades = opts.sunnyGlades ?? [];
+
+  for (let z = 0; z < n; z++) {
+    const pzN = Math.max(0, z - 1);
+    const pzS = Math.min(n - 1, z + 1);
+    const dyM = Math.max(1, (pzS - pzN) * cellM);
+    const wz = -half + (z / Math.max(1, n - 1)) * sizeM;
+    for (let x = 0; x < n; x++) {
+      const i = z * n + x;
+      const wx = -half + (x / Math.max(1, n - 1)) * sizeM;
+      const pxW = Math.max(0, x - 1);
+      const pxE = Math.min(n - 1, x + 1);
+      const dxM = Math.max(1, (pxE - pxW) * cellM);
+      const dhdx = (elevArr[z * n + pxE] - elevArr[z * n + pxW]) / dxM;
+      const dhdz = (elevArr[pzS * n + x] - elevArr[pzN * n + x]) / dyM;
+      const gradMag = Math.hypot(dhdx, dhdz);
+      const slopeDeg = (Math.atan(gradMag) * 180) / Math.PI;
+      slopeArr[i] = slopeDeg;
+      northArr[i] = gradMag > 0.08 ? clamp(dhdz / Math.max(0.08, gradMag), -1, 1) : 0;
+
+      let b = warpedBiomeMask[i];
+      if (isWaterArr[i]) {
+        warpedBiomeMask[i] = BIOME_WATER;
+        continue;
+      }
+
+      // Check Sunny Glade clearing overrides (matches irregular glades everywhere)
+      let inGlade = false;
+      for (let gi = 0; gi < glades.length; gi++) {
+        const g = glades[gi];
+        const dx = wx - g.cx;
+        const dz = wz - g.cz;
+        const maxR = g.radiusM * Math.max(1, g.aspect) * 1.88;
+        if (dx * dx + dz * dz > maxR * maxR) continue;
+        if (computeIrregularGladeNormDist(wx, wz, g) < 0.90) {
+          inGlade = true;
+          break;
+        }
+      }
+      if (inGlade) {
+        warpedBiomeMask[i] = BIOME_GRASS;
+        continue;
+      }
+
+      if (
+        b === BIOME_FOREST &&
+        wDist[i] > 6 * scale &&
+        bankWArr[i] <= 95 &&
+        elevArr[i] < treeLineM &&
+        slopeDeg < 32
+      ) {
+        isForest[i] = 1;
+      }
+    }
+  }
+
+  // 3. Signed distance transform (>0 inside forest, <0 outside in apron/meadow)
+  const signedEdgeDistM = computeSignedForestEdgeDistanceM(isForest, n, cellM);
+
   const forestTypes = new Uint8Array(total);
   const edgeFactor = new Uint8Array(total);
+  const heightFactor = new Uint8Array(total);
+  const shrubFactor = new Uint8Array(total);
+  const ecoRgba = new Uint8Array(total * 4);
+  const typeWeights = new Uint8Array(total * FOREST_WEIGHT_COUNT);
+  const tmpW = new Float32Array(FOREST_WEIGHT_COUNT);
+  const tmpTint: [number, number, number] = [1, 1, 1];
 
   for (let z = 0; z < n; z++) {
     const wz = -half + (z / Math.max(1, n - 1)) * sizeM;
-    const sz = Math.min(gridSize - 1, Math.round((z / Math.max(1, n - 1)) * (gridSize - 1)));
-    const rowS = sz * gridSize;
     for (let x = 0; x < n; x++) {
       const i = z * n + x;
-      const sx = Math.min(gridSize - 1, Math.round((x / Math.max(1, n - 1)) * (gridSize - 1)));
-      const si = rowS + sx;
-      const b = biomeMask[si];
       const wx = -half + (x / Math.max(1, n - 1)) * sizeM;
+      const b = warpedBiomeMask[i];
       const slopeDeg = slopeArr[i];
       const northFacing = northArr[i];
       const altRatio = elevArr[i] / Math.max(100, treeLineM);
+      const sd = signedEdgeDistM[i];
 
-      if (slopeDeg >= 32) {
-        continue;
-      }
-
-      if (!isForest[i]) {
-        if (
-          b === BIOME_ROCK &&
-          wDist[i] >= 6 &&
-          bankWeight[si] <= 90 &&
-          elevArr[i] < treeLineM &&
-          slopeDeg < 31
-        ) {
-          const pocket = fbm2D(wx * 0.0045, wz * 0.0045, 3, 7309);
-          if (pocket > 0.34) {
-            forestTypes[i] = altRatio > 0.80 ? FOREST_TYPE_ALPINE : (pocket > 0.56 ? FOREST_TYPE_BOREAL : FOREST_TYPE_PINE_HEATH);
-            const f = clamp((pocket - 0.34) * 1.45 * clamp((31 - slopeDeg) / 18, 0, 1), 0.12, 0.72);
-            edgeFactor[i] = Math.round(f * 255);
-          }
+      // Mark Sunny Glades explicitly
+      let inGlade = false;
+      for (let gi = 0; gi < glades.length; gi++) {
+        const g = glades[gi];
+        const dx = wx - g.cx;
+        const dz = wz - g.cz;
+        const maxR = g.radiusM * Math.max(1, g.aspect) * 1.88;
+        if (dx * dx + dz * dz > maxR * maxR) continue;
+        if (computeIrregularGladeNormDist(wx, wz, g) < 0.92) {
+          inGlade = true;
+          break;
         }
+      }
+      if (inGlade && !isWaterArr[i]) {
+        forestTypes[i] = FOREST_TYPE_SUNNY_GLADE;
+        edgeFactor[i] = 0;
+        heightFactor[i] = 0;
+        shrubFactor[i] = 160;
+        ecoRgba[i * 4] = 255;
+        ecoRgba[i * 4 + 1] = 255;
+        ecoRgba[i * 4 + 2] = 198;
+        ecoRgba[i * 4 + 3] = 0;
         continue;
       }
 
-      const noise = fbm2D(wx * 0.0022, wz * 0.0022, 3, 5119);
+      if (isWaterArr[i] || slopeDeg >= 32) {
+        ecoRgba[i * 4] = 255;
+        ecoRgba[i * 4 + 1] = 255;
+        ecoRgba[i * 4 + 2] = 255;
+        ecoRgba[i * 4 + 3] = 0;
+        continue;
+      }
+
+      // Large seed-varied domain-warped region noise (400-1500 m) + gentle sub-region detail
+      const macroNoise = domainWarpedFbm(wx, wz, regionFreq, regionWarpAmpM, seed + 5119, 3);
+      const subNoise = fbm2D(wx * subRegionFreq, wz * subRegionFreq, 2, seed + 5237);
+      const blendNoise = clamp(macroNoise * 0.72 + subNoise * 0.28, 0, 1);
+      const meadowGroupNoise = domainWarpedFbm(wx, wz, meadowFreq, 80 * scale, seed + 5407, 2);
+
       const climate = estimateTemperatureAndMoisture({
         absLat,
         altRatio,
         northFacing,
         waterDistM: wDist[i],
         slopeDeg,
-        noise,
+        noise: blendNoise,
       });
-      forestTypes[i] = classifyForestType({
-        tempNorm: climate.tempNorm,
-        moistureNorm: climate.moistureNorm,
-        altRatio,
-        waterDistM: wDist[i],
-        noise,
-        bankType: bankArr[i] as BankCode,
-      });
+
+      computeForestTypeWeights(
+        {
+          tempNorm: climate.tempNorm,
+          moistureNorm: climate.moistureNorm,
+          altRatio,
+          waterDistM: wDist[i],
+          noise: blendNoise,
+          bankType: bankArr[i] as BankCode,
+        },
+        tmpW,
+      );
+
+      // Store normalized 6-channel weights (0..255) for exact tree-species mixing & preview parity
+      const wOff = i * FOREST_WEIGHT_COUNT;
+      for (let k = 0; k < FOREST_WEIGHT_COUNT; k++) {
+        typeWeights[wOff + k] = Math.round(clamp(tmpW[k], 0, 1) * 255);
+      }
+
+      // Ground-floor tint derived from the exact same weights as the trees
+      computeBlendedForestGroundTint(tmpW, tmpTint);
+      ecoRgba[i * 4] = clamp(Math.round(tmpTint[0] * 212), 0, 255);
+      ecoRgba[i * 4 + 1] = clamp(Math.round(tmpTint[1] * 212), 0, 255);
+      ecoRgba[i * 4 + 2] = clamp(Math.round(tmpTint[2] * 212), 0, 255);
+
+      const edgeWidthM = computeVariableEdgeWidthM(wx, wz, scale, seed);
       const slopeEase = slopeDeg > 24 ? clamp((32 - slopeDeg) / 8, 0, 1) : 1;
-      edgeFactor[i] = Math.round(clamp(computeEdgeDensityFactor(edgeDistM[i], 68) * slopeEase, 0, 1) * 255);
+      const profile = computeForestEdgeProfile(sd, edgeWidthM, meadowGroupNoise, scale);
+
+      if (isForest[i]) {
+        forestTypes[i] = getDominantForestType(tmpW);
+        const df = clamp(profile.densityFactor * slopeEase, 0, 1);
+        const hf = clamp(profile.heightFactor * lerp(0.75, 1.0, slopeEase), 0.16, 1.0);
+        const sf = clamp(profile.shrubFactor * slopeEase, 0.12, 1.0);
+        edgeFactor[i] = Math.round(df * 255);
+        heightFactor[i] = Math.round(hf * 255);
+        shrubFactor[i] = Math.round(sf * 255);
+        // Alpha encodes forest/apron ground blending weight (1 inside core, soft fade near edge)
+        ecoRgba[i * 4 + 3] = Math.round(clamp(smoothstep(-0.2, 0.85, sd / Math.max(12, edgeWidthM * 0.45)) * 0.88 + 0.12, 0, 1) * 255);
+      } else if (b === BIOME_ROCK && wDist[i] >= 6 * scale && bankWArr[i] <= 90 && elevArr[i] < treeLineM && slopeDeg < 31) {
+        // Gentle sub-treeline rocky benches: sparse wind-swept pines/krummholz blending into meadow/forest
+        const pocket = fbm2D(wx * (0.0038 / Math.max(0.35, scale)), wz * (0.0038 / Math.max(0.35, scale)), 3, seed + 7309);
+        if (pocket > 0.36) {
+          forestTypes[i] = altRatio > 0.78 ? FOREST_TYPE_ALPINE : (pocket > 0.58 ? FOREST_TYPE_BOREAL : FOREST_TYPE_PINE_HEATH);
+          const f = clamp((pocket - 0.36) * 1.15 * clamp((31 - slopeDeg) / 18, 0, 1), 0.06, 0.58);
+          edgeFactor[i] = Math.round(f * 255);
+          heightFactor[i] = Math.round(clamp(0.28 + (pocket - 0.36) * 0.9, 0.22, 0.72) * 255);
+          shrubFactor[i] = Math.round(clamp(0.32 + f * 0.5, 0.20, 0.75) * 255);
+          ecoRgba[i * 4 + 3] = Math.round(clamp(f * 0.7, 0, 1) * 255);
+        } else {
+          ecoRgba[i * 4 + 3] = 0;
+        }
+      } else if ((b === BIOME_GRASS || b === BIOME_SOIL) && wDist[i] >= 6 * scale && bankWArr[i] <= 95 && elevArr[i] < treeLineM) {
+        // Outer sapling/shrub apron + lone trees & small groups in the open meadow
+        const df = clamp(profile.densityFactor * slopeEase, 0, 0.22);
+        const hf = clamp(profile.heightFactor, 0.16, 0.80);
+        const sf = clamp(profile.shrubFactor * slopeEase, 0.18, 0.88);
+        edgeFactor[i] = Math.round(df * 255);
+        heightFactor[i] = Math.round(hf * 255);
+        shrubFactor[i] = Math.round(sf * 255);
+        // Riparian fringe hint right near calm moist banks
+        if (wDist[i] <= 22 * scale && elevArr[i] < treeLineM * 0.72) {
+          forestTypes[i] = FOREST_TYPE_RIPARIAN;
+        } else if (df > 0.01) {
+          forestTypes[i] = getDominantForestType(tmpW);
+        } else {
+          forestTypes[i] = FOREST_TYPE_NONE;
+        }
+        // Gentle grass-to-edge-litter bleed over the immediate apron
+        const apronGround = sd >= -edgeWidthM * 0.45 ? clamp(1.0 + sd / Math.max(12, edgeWidthM * 0.45), 0, 1) * 0.42 : 0;
+        ecoRgba[i * 4 + 3] = Math.round(apronGround * 255);
+      } else {
+        ecoRgba[i * 4 + 3] = 0;
+      }
     }
   }
 
-  return { size: n, forestTypes, edgeFactor };
+  return {
+    size: n,
+    forestTypes,
+    edgeFactor,
+    heightFactor,
+    shrubFactor,
+    signedEdgeDistM,
+    ecoRgba,
+    typeWeights,
+    warpedBiomeMask,
+  };
 }
 
 export interface SafeSpawnOptions {

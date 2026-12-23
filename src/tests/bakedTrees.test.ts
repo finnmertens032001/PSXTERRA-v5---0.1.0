@@ -456,7 +456,7 @@ describe('bakedTrees deterministic system', () => {
       maxElev: mapData.maxElev,
     };
 
-    expect(MAP_DATA_VERSION).toBe(6);
+    expect(MAP_DATA_VERSION).toBe(8);
     const json = JSON.stringify(serializeMapPayload(meta, mapData));
     const parsed = deserializeMapPayload(json);
 

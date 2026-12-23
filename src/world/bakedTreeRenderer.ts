@@ -615,7 +615,7 @@ export class BakedTreeRenderer {
   private buildQueue: Array<{ key: string; cell: BakedTreeCell; distSq: number }> = [];
   private buildQueuedKeys = new Set<string>();
   private mapHalfM = 3500;
-  private viewDistanceM = 3400;
+  private viewDistanceM = 6600;
   private qualityRadiusScale = 1.0;
 
   private readonly uniforms: BakedUniforms = {
@@ -871,7 +871,7 @@ export class BakedTreeRenderer {
     data: BakedTreeData | null,
     removedTreeIds: ReadonlyArray<number> = [],
     mapHalfM = 3500,
-    viewDistanceM = 3400,
+    viewDistanceM = 6600,
   ): void {
     this.clear();
     this.bakedData = data;
@@ -904,7 +904,7 @@ export class BakedTreeRenderer {
   setTierDistances(fullTreeDistM: number, billboardDistM: number, farForestDistM: number): void {
     const near = clamp(fullTreeDistM, 60, 260);
     const bb = Math.max(near + 60, clamp(billboardDistM, 160, 1000));
-    const far = Math.max(bb + 150, clamp(farForestDistM, 600, 5500));
+    const far = Math.max(bb + 150, clamp(farForestDistM, 600, 8500));
     if (
       this.customNearEndM === near &&
       this.customBillboardEndM === bb &&

@@ -14,6 +14,8 @@ import {
   type BiomeCode,
 } from '../terrain/mapTypes';
 import {
+  computeBiomeScaleFactor,
+  computeIrregularGladeNormDist,
   FOREST_TYPE_ALPINE,
   FOREST_TYPE_BOREAL,
   FOREST_TYPE_BROADLEAF,
@@ -102,23 +104,11 @@ export function findGoldenHourHour(
 }
 
 /**
- * Normalized elliptical distance from glade center with gentle organic wobble.
+ * Normalized elliptical distance from glade center with domain-warped organic irregularity.
  * < 1.0 is inside the open clearing; 1.0..1.45 is the framing forest rim.
  */
 export function computeGladeNormDist(wx: number, wz: number, site: SunnyGladeSite): number {
-  const dx = wx - site.cx;
-  const dz = wz - site.cz;
-  const ca = Math.cos(site.angle);
-  const sa = Math.sin(site.angle);
-  const lx = dx * ca + dz * sa;
-  const lz = (-dx * sa + dz * ca) / Math.max(0.65, site.aspect);
-  const theta = Math.atan2(lz, lx);
-  // Deterministic soft organic lobe wobble so clearings look natural, never circular stamps
-  const wobble =
-    1.0 +
-    0.11 * Math.sin(theta * 3.0 + site.id * 1.7) +
-    0.06 * Math.cos(theta * 5.0 - site.id * 2.9);
-  return Math.hypot(lx, lz) / Math.max(12, site.radiusM * wobble);
+  return computeIrregularGladeNormDist(wx, wz, site);
 }
 
 /**
@@ -221,12 +211,16 @@ export function findSunnyGladeSites(opts: FindGladeSitesOptions): SunnyGladeSite
 
   candidates.sort((a, b) => b.score - a.score);
 
+  const biomeScale = computeBiomeScaleFactor(opts.halfM * 2);
+  const minSeparationM = Math.max(320, 640 * biomeScale);
+
   const tryPlace = (c: { x: number; z: number; r1: number; r2: number; idx: number }, organic: boolean): SunnyGladeSite | null => {
     for (const existing of sites) {
-      if (Math.hypot(existing.cx - c.x, existing.cz - c.z) < 420) return null;
+      if (Math.hypot(existing.cx - c.x, existing.cz - c.z) < minSeparationM) return null;
     }
-    const radiusM = lerp(52, 78, c.r1);
-    const aspect = lerp(1.12, 1.52, c.r2);
+    // Sunny Glade radius: 80-220 m at full scale, scaled down sensibly on 1-2 km maps
+    const radiusM = lerp(80, 220, c.r1) * biomeScale;
+    const aspect = lerp(1.12, 1.62, c.r2);
     const angle = hash2D(seedA + c.idx, seedB - c.idx, 9473) * Math.PI;
     return {
       id: 1 + sites.length,

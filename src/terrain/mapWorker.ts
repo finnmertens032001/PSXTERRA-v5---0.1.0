@@ -7,8 +7,9 @@
  * 3. materializeFull: applies the EXACT SAME rivers, lakes, and water levels to the full 4m world.
  */
 
+import { clamp } from '../core/math';
 import type { DemTile, RgbaImage } from '../data/types';
-import { estimateTreeLineM } from '../world/biomeEcology';
+import { computeMapEcology, estimateTreeLineM } from '../world/biomeEcology';
 import { findSunnyGladeSites } from '../world/sunnyGlade';
 import { buildForestFieldFromBiomeMaskPure } from './bakedForestBuilder';
 import {
@@ -18,6 +19,7 @@ import {
 } from './bakedTrees';
 import { buildBiomeAndColorTemplate } from './biomeMask';
 import { buildFlowAnalysis, buildRiversAndCarve, type FlowAnalysis } from './flowHydrology';
+import { buildOuterLandscape } from './outerLandscapeBuilder';
 import {
   createCenteredOrigin,
   downsampleByteGrid,
@@ -35,6 +37,7 @@ import {
   type CoarseReliefData,
   type ComputedLakeMesh,
   type GeneratedMapData,
+  type MapEcologySnapshot,
   type MapGenerationParams,
   type MapPreviewData,
   type MapRiverPath,
@@ -108,6 +111,34 @@ interface CachedArea {
 
 let cached: CachedArea | null = null;
 
+function cloneEcology(eco: MapEcologySnapshot): MapEcologySnapshot {
+  return {
+    size: eco.size,
+    forestTypes: eco.forestTypes.slice(),
+    edgeFactor: eco.edgeFactor.slice(),
+    heightFactor: eco.heightFactor.slice(),
+    shrubFactor: eco.shrubFactor.slice(),
+    signedEdgeDistM: eco.signedEdgeDistM.slice(),
+    ecoRgba: eco.ecoRgba.slice(),
+    typeWeights: eco.typeWeights.slice(),
+    warpedBiomeMask: eco.warpedBiomeMask.slice(),
+  };
+}
+
+function collectEcologyTransfers(eco?: MapEcologySnapshot): Transferable[] {
+  if (!eco) return [];
+  return [
+    eco.forestTypes.buffer,
+    eco.edgeFactor.buffer,
+    eco.heightFactor.buffer,
+    eco.shrubFactor.buffer,
+    eco.signedEdgeDistM.buffer,
+    eco.ecoRgba.buffer,
+    eco.typeWeights.buffer,
+    eco.warpedBiomeMask.buffer,
+  ];
+}
+
 function buildPreview(
   area: CachedArea,
   sliders: MapSliderParams,
@@ -135,6 +166,54 @@ function buildPreview(
   area.lastRivers = res.rivers;
   area.lastLakes = res.lakes;
 
+  const bankWeightU8 = new Uint8Array(res.bankWeight.length);
+  for (let i = 0; i < bankWeightU8.length; i++) {
+    bankWeightU8[i] = Math.round(clamp(res.bankWeight[i], 0, 1) * 255);
+  }
+  const treeLineM = estimateTreeLineM(area.params.lat);
+  const halfM = area.sizeM * 0.5;
+  const sunnyGlades = findSunnyGladeSites({
+    halfM,
+    seedLat: area.params.lat,
+    seedLon: area.params.lon,
+    treeLineM,
+    getHeight: (x, z) => sampleHeightfieldWorld(res.heights, PREVIEW_GRID_SIZE, area.sizeM, x, z),
+    getWaterDistM: (x, z) => sampleWaterSdfWorld(res.waterSdf, PREVIEW_GRID_SIZE, area.sizeM, x, z),
+    getSlopeDeg: (x, z) => {
+      const e = 8;
+      const hW = sampleHeightfieldWorld(res.heights, PREVIEW_GRID_SIZE, area.sizeM, x - e, z);
+      const hE = sampleHeightfieldWorld(res.heights, PREVIEW_GRID_SIZE, area.sizeM, x + e, z);
+      const hN = sampleHeightfieldWorld(res.heights, PREVIEW_GRID_SIZE, area.sizeM, x, z - e);
+      const hS = sampleHeightfieldWorld(res.heights, PREVIEW_GRID_SIZE, area.sizeM, x, z + e);
+      return (Math.atan(Math.hypot((hE - hW) / (2 * e), (hS - hN) / (2 * e))) * 180) / Math.PI;
+    },
+    isForestOrGrass: (x, z) => {
+      const gx = clamp(Math.round(((x + halfM) / area.sizeM) * (PREVIEW_GRID_SIZE - 1)), 0, PREVIEW_GRID_SIZE - 1);
+      const gz = clamp(Math.round(((z + halfM) / area.sizeM) * (PREVIEW_GRID_SIZE - 1)), 0, PREVIEW_GRID_SIZE - 1);
+      const b = area.previewBiomeMask[gz * PREVIEW_GRID_SIZE + gx];
+      return b === BIOME_FOREST || b === BIOME_GRASS;
+    },
+    maxSites: 2,
+    ensureOneFallback: false,
+  });
+
+  const ecology = computeMapEcology({
+    heights: res.heights,
+    gridSize: PREVIEW_GRID_SIZE,
+    sizeM: area.sizeM,
+    biomeMask: area.previewBiomeMask,
+    bankMask: res.bankMask,
+    bankWeight: bankWeightU8,
+    activeWaterSurface: res.waterSurface,
+    waterSdf: res.waterSdf,
+    waterSdfSize: PREVIEW_GRID_SIZE,
+    lat: area.params.lat,
+    lon: area.params.lon,
+    treeLineM,
+    outSize: 128,
+    sunnyGlades,
+  });
+
   return {
     gridSize: PREVIEW_GRID_SIZE,
     sizeM: area.sizeM,
@@ -152,6 +231,8 @@ function buildPreview(
     lakes: res.lakes,
     editMetas: res.editMetas,
     seaLevelY: res.seaLevelY,
+    ecology,
+    sunnyGlades,
   };
 }
 
@@ -258,6 +339,7 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
           preview.bankWeight.buffer,
           preview.colorTintRgb.buffer,
           coarseRelief.heights.buffer,
+          ...collectEcologyTransfers(preview.ecology),
         ],
       );
       return;
@@ -280,6 +362,7 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
           preview.bankMask.buffer,
           preview.bankWeight.buffer,
           preview.colorTintRgb.buffer,
+          ...collectEcologyTransfers(preview.ecology),
         ],
       );
       return;
@@ -329,24 +412,6 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
           ? indexWaterTiles(fullRes.waterTileMeta, fullRes.waterTiles)
           : undefined;
       const treeLineM = estimateTreeLineM(area.params.lat);
-      const forestField = buildForestFieldFromBiomeMaskPure({
-        lat: area.params.lat,
-        sizeM: area.sizeM,
-        halfM: area.halfM,
-        gridSize: area.gridSize,
-        spacingM: area.spacingM,
-        heights: fullRes.heights,
-        activeWaterSurface: fullRes.waterSurface,
-        waterSdfSize: fullRes.waterSdfSize,
-        waterSdf: fullRes.waterSdf,
-        waterTileMeta: fullRes.waterTileMeta,
-        waterTiles: fullRes.waterTiles,
-        waterTileMap,
-        biomeMask: area.biomeMask,
-        bankMask: fullRes.bankMask,
-        bankWeight: bankWeightU8,
-        treeLineM,
-      });
 
       const getWaterDistM = (wx: number, wz: number): number => {
         if (fullRes.waterTileMeta && waterTileMap) {
@@ -385,6 +450,47 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
         ensureOneFallback: false,
       });
 
+      // Single shared biome & ecology snapshot driving 2D view, 3D preview, ground shader, undergrowth, and tree baking
+      const sharedEcology = computeMapEcology({
+        heights: fullRes.heights,
+        gridSize: area.gridSize,
+        sizeM: area.sizeM,
+        biomeMask: area.biomeMask,
+        bankMask: fullRes.bankMask,
+        bankWeight: bankWeightU8,
+        activeWaterSurface: fullRes.waterSurface,
+        waterSdf: fullRes.waterSdf,
+        waterSdfSize: fullRes.waterSdfSize,
+        lat: area.params.lat,
+        lon: area.params.lon,
+        treeLineM,
+        outSize: 128,
+        sunnyGlades,
+      });
+      preview.ecology = cloneEcology(sharedEcology);
+      preview.sunnyGlades = sunnyGlades;
+
+      const forestField = buildForestFieldFromBiomeMaskPure({
+        lat: area.params.lat,
+        lon: area.params.lon,
+        sizeM: area.sizeM,
+        halfM: area.halfM,
+        gridSize: area.gridSize,
+        spacingM: area.spacingM,
+        heights: fullRes.heights,
+        activeWaterSurface: fullRes.waterSurface,
+        waterSdfSize: fullRes.waterSdfSize,
+        waterSdf: fullRes.waterSdf,
+        waterTileMeta: fullRes.waterTileMeta,
+        waterTiles: fullRes.waterTiles,
+        waterTileMap,
+        biomeMask: area.biomeMask,
+        bankMask: fullRes.bankMask,
+        bankWeight: bankWeightU8,
+        treeLineM,
+        ecology: sharedEcology,
+      });
+
       const treeSeed = computeMapTreeSeed(area.params.lat, area.params.lon);
       const bakedTrees = bakeTreesForMap({
         seed: treeSeed,
@@ -405,6 +511,27 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
         onProgress: (f) => {
           ctx.postMessage({ id: req.id, type: 'progress', frac: 0.74 + f * 0.24, stage: 'Baking deterministic forest trees...' });
         },
+      });
+
+      const outerLandscape = buildOuterLandscape({
+        flowAnalysis: area.flowAnalysis,
+        sizeM: area.sizeM,
+        halfM: area.halfM,
+        gridSize: area.gridSize,
+        heights: fullRes.heights,
+        activeWaterSurface: fullRes.waterSurface,
+        biomeMask: area.biomeMask,
+        colorTintSize: area.colorTintSize,
+        colorTintRgb: area.colorTintRgb,
+        ecology: sharedEcology,
+        rivers: area.lastRivers,
+        seaLevelY: fullRes.seaLevelY,
+        minElev: area.minElev,
+        maxElev: area.maxElev,
+        sliders,
+        lat: area.params.lat,
+        lon: area.params.lon,
+        treeLineM,
       });
 
       const data: GeneratedMapData = {
@@ -437,6 +564,8 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
         bakedTrees,
         removedTreeIds: [],
         sunnyGlades,
+        ecology: sharedEcology,
+        outerLandscape,
         preview,
       };
 
@@ -459,6 +588,16 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
         preview.bankMask.buffer,
         preview.bankWeight.buffer,
         preview.colorTintRgb.buffer,
+        outerLandscape.heights.buffer,
+        outerLandscape.biomeRgba.buffer,
+        outerLandscape.waterSurface.buffer,
+        outerLandscape.borderHeightsNorth.buffer,
+        outerLandscape.borderHeightsSouth.buffer,
+        outerLandscape.borderHeightsWest.buffer,
+        outerLandscape.borderHeightsEast.buffer,
+        outerLandscape.impostorSites.buffer,
+        ...collectEcologyTransfers(data.ecology),
+        ...collectEcologyTransfers(preview.ecology),
         ...collectBakedTreeTransfers(bakedTrees),
       ];
       if (data.waterTiles) {

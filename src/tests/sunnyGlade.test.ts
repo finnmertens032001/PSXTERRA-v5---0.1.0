@@ -3,6 +3,7 @@ import { FOREST_TYPE_BROADLEAF, FOREST_TYPE_NONE, FOREST_TYPE_SUNNY_GLADE } from
 import { computeCelestialState } from '../world/celestial';
 import { generateCellInstances, type ForestSample } from '../world/forestField';
 import {
+  computeGladeNormDist,
   computeGoldenHourFactor,
   findBiomeTeleportTarget,
   findGoldenHourHour,
@@ -126,6 +127,46 @@ describe('Sunny Glade placement & spatial blend', () => {
     expect(far.rim).toBe(0);
     expect(far.aura).toBe(0);
     expect(far.site).toBeNull();
+  });
+
+  it('sizes Sunny Glade radii to 80-220 m at full scale, scales on 1-2 km maps, and shapes contours irregularly', () => {
+    const full = findSunnyGladeSites({
+      halfM: 2000,
+      seedLat: 46.65,
+      seedLon: 11.98,
+      treeLineM: 1800,
+      getHeight: () => 400,
+      getWaterDistM: () => 250,
+      getSlopeDeg: () => 4,
+      ensureOneFallback: true,
+    });
+    expect(full.length).toBeGreaterThanOrEqual(1);
+    expect(full[0].radiusM).toBeGreaterThanOrEqual(80);
+    expect(full[0].radiusM).toBeLessThanOrEqual(220);
+
+    const small = findSunnyGladeSites({
+      halfM: 600,
+      seedLat: 46.65,
+      seedLon: 11.98,
+      treeLineM: 1800,
+      getHeight: () => 400,
+      getWaterDistM: () => 250,
+      getSlopeDeg: () => 4,
+      ensureOneFallback: true,
+    });
+    expect(small.length).toBeGreaterThanOrEqual(1);
+    expect(small[0].radiusM).toBeLessThan(full[0].radiusM);
+
+    // Check contour irregularity around a circle at fixed radius
+    const site: SunnyGladeSite = { id: 3, cx: 0, cz: 0, radiusM: 140, aspect: 1.0, angle: 0, organic: true };
+    const samples: number[] = [];
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      samples.push(computeGladeNormDist(Math.cos(a) * 140, Math.sin(a) * 140, site));
+    }
+    const minD = Math.min(...samples);
+    const maxD = Math.max(...samples);
+    expect(maxD - minD).toBeGreaterThan(0.15);
   });
 });
 

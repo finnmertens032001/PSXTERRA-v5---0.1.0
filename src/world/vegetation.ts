@@ -100,6 +100,18 @@ interface PooledBucket {
   used: number;
 }
 
+export interface GroundContext {
+  biomeCode?: number;
+  bankCode?: number;
+  bankWeight?: number;
+  moisture?: number;
+  altRatio?: number;
+  slopeDeg?: number;
+  waterDistM?: number;
+}
+
+const GROUND_RADIUS_M = 76;
+
 interface CachedCell {
   key: string;
   cellX: number;
@@ -123,7 +135,14 @@ interface CachedCell {
   ferns: Float32Array;
   grass: Float32Array;
   tallGrass: Float32Array;
+  dryTufts: Float32Array;
   wildflowers: Float32Array;
+  wildflowersCool: Float32Array;
+  stones: Float32Array;
+  reeds: Float32Array;
+  sedges: Float32Array;
+  saplingsConifer: Float32Array;
+  saplingsBroad: Float32Array;
   mushrooms: Float32Array;
   trunksColl: TrunkCollider[];
   casters: BlobCaster[];
@@ -152,6 +171,7 @@ interface BandUniforms {
   uWindStrength: THREE.IUniform<number>;
   uCameraPos: THREE.IUniform<THREE.Vector3>;
   uNearRadius: THREE.IUniform<number>;
+  uGroundRadius: THREE.IUniform<number>;
   uGladeGolden: THREE.IUniform<number>;
   uGladeCount: THREE.IUniform<number>;
   uGladeCenters: THREE.IUniform<THREE.Vector4[]>;
@@ -214,13 +234,14 @@ function makeFoliageBandMaterial(
     alphaTest: isTrunk ? 0.0 : 0.48,
     side: isTrunk ? THREE.FrontSide : THREE.DoubleSide,
   });
-  mat.customProgramCacheKey = () => `psx-veg-${fadeMode}-${swayAmp.toFixed(2)}`;
+  mat.customProgramCacheKey = () => `psx-veg-v2-${fadeMode}-${swayAmp.toFixed(2)}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = u.uWindTime;
     shader.uniforms.uWindDir = u.uWindDir;
     shader.uniforms.uWindStrength = u.uWindStrength;
     shader.uniforms.uCameraPos = u.uCameraPos;
     shader.uniforms.uNearRadius = u.uNearRadius;
+    shader.uniforms.uGroundRadius = u.uGroundRadius;
     shader.uniforms.uGladeGolden = u.uGladeGolden;
     shader.uniforms.uGladeCount = u.uGladeCount;
     shader.uniforms.uGladeCenters = u.uGladeCenters;
@@ -234,11 +255,16 @@ function makeFoliageBandMaterial(
         uniform vec2 uWindDir;
         uniform float uWindStrength;
         uniform float uSwayAmp;
-        varying vec3 vVegWorldPos;`,
+        varying vec3 vVegWorldPos;
+        varying float vInstJitter;`,
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
+        vInstJitter = 0.0;
+        #ifdef USE_INSTANCING
+          vInstJitter = fract(sin(dot(instanceMatrix[3].xz, vec2(12.9898, 78.233))) * 43758.5453);
+        #endif
         ${
           swayAmp > 0
             ? `
@@ -274,7 +300,9 @@ function makeFoliageBandMaterial(
         `
         : `
           float camD = length(vVegWorldPos.xz - uCameraPos.xz);
-          float fadeVis = 1.0 - smoothstep(uNearRadius * 0.48, uNearRadius * 0.74, camD);
+          float fadeStart = uGroundRadius * (0.40 + vInstJitter * 0.36);
+          float fadeEnd = uGroundRadius * (0.64 + vInstJitter * 0.40);
+          float fadeVis = 1.0 - smoothstep(fadeStart, fadeEnd, camD);
           if (fadeVis <= bayer4Threshold(gl_FragCoord.xy) + 0.02) discard;
         `;
 
@@ -284,10 +312,12 @@ function makeFoliageBandMaterial(
         `#include <common>
         uniform vec3 uCameraPos;
         uniform float uNearRadius;
+        uniform float uGroundRadius;
         uniform float uGladeGolden;
         uniform float uGladeCount;
         uniform vec4 uGladeCenters[${MAX_ACTIVE_GLADES}];
         varying vec3 vVegWorldPos;
+        varying float vInstJitter;
         ${BAYER_GLSL}`,
       )
       .replace(
@@ -350,6 +380,7 @@ export class VegetationSystem {
     uWindStrength: { value: 1.0 },
     uCameraPos: { value: new THREE.Vector3() },
     uNearRadius: { value: 150 },
+    uGroundRadius: { value: GROUND_RADIUS_M },
     uGladeGolden: { value: 0 },
     uGladeCount: { value: 0 },
     uGladeCenters: {
@@ -362,6 +393,9 @@ export class VegetationSystem {
     },
   };
   private sunnyGlades: SunnyGladeSite[] = [];
+  private mapSeed = 0;
+  private groundContextProvider: ((wx: number, wz: number, out: GroundContext) => void) | null = null;
+  private readonly _groundCtx: GroundContext = {};
 
   private readonly cardGeo: THREE.BufferGeometry;
   private readonly trunkGeo: THREE.CylinderGeometry;
@@ -379,7 +413,14 @@ export class VegetationSystem {
   private readonly fernMat: THREE.MeshLambertMaterial;
   private readonly grassMat: THREE.MeshLambertMaterial;
   private readonly tallGrassMat: THREE.MeshLambertMaterial;
+  private readonly dryTuftMat: THREE.MeshLambertMaterial;
   private readonly wildflowerMat: THREE.MeshLambertMaterial;
+  private readonly wildflowerCoolMat: THREE.MeshLambertMaterial;
+  private readonly stoneMat: THREE.MeshLambertMaterial;
+  private readonly reedMat: THREE.MeshLambertMaterial;
+  private readonly sedgeMat: THREE.MeshLambertMaterial;
+  private readonly saplingConiferMat: THREE.MeshLambertMaterial;
+  private readonly saplingBroadMat: THREE.MeshLambertMaterial;
   private readonly mushroomMat: THREE.MeshLambertMaterial;
 
   private readonly coniferDepth: THREE.MeshDepthMaterial;
@@ -401,7 +442,14 @@ export class VegetationSystem {
   private nearFerns!: PooledBucket;
   private nearGrass!: PooledBucket;
   private nearTallGrass!: PooledBucket;
+  private nearDryTufts!: PooledBucket;
   private nearWildflowers!: PooledBucket;
+  private nearWildflowersCool!: PooledBucket;
+  private nearStones!: PooledBucket;
+  private nearReeds!: PooledBucket;
+  private nearSedges!: PooledBucket;
+  private nearSaplingsConifer!: PooledBucket;
+  private nearSaplingsBroad!: PooledBucket;
   private nearMushrooms!: PooledBucket;
 
   private castShadows = false;
@@ -444,7 +492,14 @@ export class VegetationSystem {
     this.fernMat = makeFoliageBandMaterial(foliage.fern, this.uniforms, 0.045, 'shrub');
     this.grassMat = makeFoliageBandMaterial(foliage.grassTuft, this.uniforms, 0.06, 'shrub');
     this.tallGrassMat = makeFoliageBandMaterial(foliage.tallGrass, this.uniforms, 0.07, 'shrub');
+    this.dryTuftMat = makeFoliageBandMaterial(foliage.dryTuft, this.uniforms, 0.05, 'shrub');
     this.wildflowerMat = makeFoliageBandMaterial(foliage.wildflower, this.uniforms, 0.065, 'shrub');
+    this.wildflowerCoolMat = makeFoliageBandMaterial(foliage.wildflowerCool, this.uniforms, 0.06, 'shrub');
+    this.stoneMat = makeFoliageBandMaterial(foliage.stone, this.uniforms, 0.0, 'shrub');
+    this.reedMat = makeFoliageBandMaterial(foliage.shoreReed, this.uniforms, 0.055, 'shrub');
+    this.sedgeMat = makeFoliageBandMaterial(foliage.sedge, this.uniforms, 0.05, 'shrub');
+    this.saplingConiferMat = makeFoliageBandMaterial(foliage.conifer, this.uniforms, 0.025, 'shrub');
+    this.saplingBroadMat = makeFoliageBandMaterial(foliage.broadleaf, this.uniforms, 0.03, 'shrub');
     this.mushroomMat = makeFoliageBandMaterial(foliage.mushroom, this.uniforms, 0.0, 'shrub');
 
     this.coniferDepth = makeDepthMat(foliage.conifer);
@@ -497,7 +552,14 @@ export class VegetationSystem {
     this.disposeBucket(this.nearFerns);
     this.disposeBucket(this.nearGrass);
     this.disposeBucket(this.nearTallGrass);
+    this.disposeBucket(this.nearDryTufts);
     this.disposeBucket(this.nearWildflowers);
+    this.disposeBucket(this.nearWildflowersCool);
+    this.disposeBucket(this.nearStones);
+    this.disposeBucket(this.nearReeds);
+    this.disposeBucket(this.nearSedges);
+    this.disposeBucket(this.nearSaplingsConifer);
+    this.disposeBucket(this.nearSaplingsBroad);
     this.disposeBucket(this.nearMushrooms);
 
     const nearCap = Math.max(256, this.cfg.MAX_NEAR_TREES);
@@ -511,13 +573,20 @@ export class VegetationSystem {
     this.nearAutumns = this.makeBucket(this.cardGeo, this.autumnMat, Math.ceil(nearCap * 0.45), this.broadDepth, true);
     this.nearDeadTrees = this.makeBucket(this.cardGeo, this.deadTreeMat, Math.ceil(nearCap * 0.22));
     this.nearTrunks = this.makeBucket(this.trunkGeo, this.trunkMat, nearCap, undefined, true);
-    this.nearFallenLogs = this.makeBucket(this.trunkGeo, this.trunkMat, Math.ceil(nearCap * 0.2));
-    this.nearBushes = this.makeBucket(this.cardGeo, this.bushMat, Math.ceil(nearCap * 0.65));
-    this.nearFerns = this.makeBucket(this.cardGeo, this.fernMat, Math.ceil(nearCap * 0.75));
-    this.nearGrass = this.makeBucket(this.cardGeo, this.grassMat, Math.ceil(nearCap * 0.85));
+    this.nearFallenLogs = this.makeBucket(this.trunkGeo, this.trunkMat, Math.ceil(nearCap * 0.16));
+    this.nearBushes = this.makeBucket(this.cardGeo, this.bushMat, Math.ceil(nearCap * 0.55));
+    this.nearFerns = this.makeBucket(this.cardGeo, this.fernMat, Math.ceil(nearCap * 0.65));
+    this.nearGrass = this.makeBucket(this.cardGeo, this.grassMat, nearCap);
     this.nearTallGrass = this.makeBucket(this.cardGeo, this.tallGrassMat, Math.ceil(nearCap * 0.85));
-    this.nearWildflowers = this.makeBucket(this.cardGeo, this.wildflowerMat, Math.ceil(nearCap * 0.75));
-    this.nearMushrooms = this.makeBucket(this.cardGeo, this.mushroomMat, Math.ceil(nearCap * 0.45));
+    this.nearDryTufts = this.makeBucket(this.cardGeo, this.dryTuftMat, Math.ceil(nearCap * 0.45));
+    this.nearWildflowers = this.makeBucket(this.cardGeo, this.wildflowerMat, Math.ceil(nearCap * 0.55));
+    this.nearWildflowersCool = this.makeBucket(this.cardGeo, this.wildflowerCoolMat, Math.ceil(nearCap * 0.45));
+    this.nearStones = this.makeBucket(this.cardGeo, this.stoneMat, Math.ceil(nearCap * 0.35));
+    this.nearReeds = this.makeBucket(this.cardGeo, this.reedMat, Math.ceil(nearCap * 0.30));
+    this.nearSedges = this.makeBucket(this.cardGeo, this.sedgeMat, Math.ceil(nearCap * 0.30));
+    this.nearSaplingsConifer = this.makeBucket(this.cardGeo, this.saplingConiferMat, Math.ceil(nearCap * 0.22));
+    this.nearSaplingsBroad = this.makeBucket(this.cardGeo, this.saplingBroadMat, Math.ceil(nearCap * 0.22));
+    this.nearMushrooms = this.makeBucket(this.cardGeo, this.mushroomMat, Math.ceil(nearCap * 0.30));
   }
 
   applyConfig(cfg: AppConfig): void {
@@ -587,6 +656,16 @@ export class VegetationSystem {
   setWaterExclusion(fn: ((wx: number, wz: number) => number) | null, marginM = 6): void {
     this.waterSdfFn = fn;
     this.waterMarginM = marginM;
+    this.invalidateCells();
+  }
+
+  /** Provides deterministic map seed & per-sample biome/bank/moisture/slope context for ground cover. */
+  setGroundContext(
+    seed: number,
+    provider: ((wx: number, wz: number, out: GroundContext) => void) | null,
+  ): void {
+    this.mapSeed = seed | 0;
+    this.groundContextProvider = provider;
     this.invalidateCells();
   }
 
@@ -719,8 +798,48 @@ export class VegetationSystem {
     const centerH = this.sampler.heightAt(cx, cz);
     if (centerH === null) return null;
 
-    const effDensity = clamp(this.cfg.FOREST_DENSITY_SCALE * this.qualityDensityScale, 0.1, 2.0);
-    const maxPerCell = 1400;
+    const effDensity = clamp(this.cfg.FOREST_DENSITY_SCALE * this.qualityDensityScale, 0.0, 2.0);
+    if (effDensity <= 0.01) {
+      const empty = new Float32Array(0);
+      return {
+        key: `near:${cellX},${cellZ}`,
+        cellX,
+        cellZ,
+        cx,
+        cy: centerH,
+        cz,
+        radius: cellSize * 0.72,
+        conifers: empty,
+        broads: empty,
+        birches: empty,
+        dwarves: empty,
+        pines: empty,
+        willows: empty,
+        autumns: empty,
+        deadTrees: empty,
+        trunks: empty,
+        fallenLogs: empty,
+        bushes: empty,
+        ferns: empty,
+        grass: empty,
+        tallGrass: empty,
+        dryTufts: empty,
+        wildflowers: empty,
+        wildflowersCool: empty,
+        stones: empty,
+        reeds: empty,
+        sedges: empty,
+        saplingsConifer: empty,
+        saplingsBroad: empty,
+        mushrooms: empty,
+        trunksColl: [],
+        casters: [],
+        treeCount: 0,
+        undergrowthCount: 0,
+      };
+    }
+    const maxPerCell = this.undergrowthOnly ? 1100 : 1400;
+    const ctx = this._groundCtx;
 
     const instances = generateCellInstances({
       cellX,
@@ -729,7 +848,27 @@ export class VegetationSystem {
       band: 'near',
       densityScale: effDensity,
       maxInstances: maxPerCell,
-      sampleAt: (wx, wz) => this.sampleForestAt(wx, wz),
+      seed: this.mapSeed,
+      sampleAt: (wx, wz) => {
+        const base = this.sampleForestAt(wx, wz);
+        if (!base || !this.groundContextProvider) return base;
+        ctx.biomeCode = undefined;
+        ctx.bankCode = undefined;
+        ctx.bankWeight = undefined;
+        ctx.moisture = undefined;
+        ctx.altRatio = undefined;
+        ctx.slopeDeg = undefined;
+        ctx.waterDistM = undefined;
+        this.groundContextProvider(wx, wz, ctx);
+        if (ctx.biomeCode !== undefined) base.biomeCode = ctx.biomeCode;
+        if (ctx.bankCode !== undefined) base.bankCode = ctx.bankCode;
+        if (ctx.bankWeight !== undefined) base.bankWeight = ctx.bankWeight;
+        if (ctx.moisture !== undefined) base.moisture = ctx.moisture;
+        if (ctx.altRatio !== undefined) base.altRatio = ctx.altRatio;
+        if (ctx.slopeDeg !== undefined) base.slopeDeg = ctx.slopeDeg;
+        if (ctx.waterDistM !== undefined) base.waterDistM = ctx.waterDistM;
+        return base;
+      },
     });
 
     const conifers: number[] = [];
@@ -746,7 +885,14 @@ export class VegetationSystem {
     const ferns: number[] = [];
     const grass: number[] = [];
     const tallGrass: number[] = [];
+    const dryTufts: number[] = [];
     const wildflowers: number[] = [];
+    const wildflowersCool: number[] = [];
+    const stones: number[] = [];
+    const reeds: number[] = [];
+    const sedges: number[] = [];
+    const saplingsConifer: number[] = [];
+    const saplingsBroad: number[] = [];
     const mushrooms: number[] = [];
     const trunksColl: TrunkCollider[] = [];
     const casters: BlobCaster[] = [];
@@ -760,11 +906,16 @@ export class VegetationSystem {
       const inst = instances[i];
       if (this.undergrowthOnly && !inst.isUndergrowth) continue;
 
-      // Block normal trees/flora on water & beaches; allow riparian willows slightly closer
+      // Block normal trees/flora on water & beaches; allow riparian reeds/sedges right outside water
       if (this.waterSdfFn) {
         const sdfDist = this.waterSdfFn(inst.wx, inst.wz);
+        const gk = inst.groundKind;
         const clearance = inst.isUndergrowth
-          ? Math.max(this.waterMarginM, 3.8)
+          ? gk === 'reed' || gk === 'sedge'
+            ? 1.0
+            : gk === 'stone'
+              ? 1.8
+              : Math.max(this.waterMarginM, 3.8)
           : inst.species === SPECIES_WILLOW
             ? Math.max(4.5, this.waterMarginM * 0.65)
             : Math.max(this.waterMarginM, inst.widthM * 0.58 + 3.5);
@@ -792,23 +943,41 @@ export class VegetationSystem {
           undergrowthCount++;
           continue;
         }
-        _pos.set(inst.wx, h - (gk === 'mushroom' ? 0.04 : 0.14), inst.wz);
+        const sinkY =
+          gk === 'mushroom'
+            ? 0.04
+            : gk === 'stone'
+              ? 0.08
+              : gk === 'reed' || gk === 'sedge'
+                ? 0.12
+                : gk === 'sapling'
+                  ? 0.18
+                  : 0.14;
+        _pos.set(inst.wx, h - sinkY, inst.wz);
         _euler.set(0, inst.yaw, 0);
         _quat.setFromEuler(_euler);
         _scale.set(inst.widthM, inst.heightM, inst.widthM);
         _m4.compose(_pos, _quat, _scale);
-        const target =
-          gk === 'fern'
-            ? ferns
-            : gk === 'grass'
-              ? grass
-              : gk === 'tallGrass'
-                ? tallGrass
-                : gk === 'wildflower'
-                  ? wildflowers
-                  : gk === 'mushroom'
-                    ? mushrooms
-                    : bushes;
+        let target: number[];
+        if (gk === 'fern') target = ferns;
+        else if (gk === 'grass') target = grass;
+        else if (gk === 'tallGrass') target = tallGrass;
+        else if (gk === 'dryTuft') target = dryTufts;
+        else if (gk === 'wildflower') target = wildflowers;
+        else if (gk === 'wildflowerCool') target = wildflowersCool;
+        else if (gk === 'stone') target = stones;
+        else if (gk === 'reed') target = reeds;
+        else if (gk === 'sedge') target = sedges;
+        else if (gk === 'mushroom') target = mushrooms;
+        else if (gk === 'sapling') {
+          const isConif =
+            inst.species === SPECIES_CONIFER ||
+            inst.species === SPECIES_PINE ||
+            inst.species === SPECIES_DWARF_PINE;
+          target = isConif ? saplingsConifer : saplingsBroad;
+        } else {
+          target = bushes;
+        }
         for (let k = 0; k < 16; k++) target.push(_m4.elements[k]);
         undergrowthCount++;
         continue;
@@ -896,7 +1065,14 @@ export class VegetationSystem {
       ferns: new Float32Array(ferns),
       grass: new Float32Array(grass),
       tallGrass: new Float32Array(tallGrass),
+      dryTufts: new Float32Array(dryTufts),
       wildflowers: new Float32Array(wildflowers),
+      wildflowersCool: new Float32Array(wildflowersCool),
+      stones: new Float32Array(stones),
+      reeds: new Float32Array(reeds),
+      sedges: new Float32Array(sedges),
+      saplingsConifer: new Float32Array(saplingsConifer),
+      saplingsBroad: new Float32Array(saplingsBroad),
       mushrooms: new Float32Array(mushrooms),
       trunksColl,
       casters,
@@ -909,27 +1085,31 @@ export class VegetationSystem {
     return clamp(this.cfg.FOREST_NEAR_RADIUS_M * this.qualityRadiusScale, 45, 280);
   }
 
+  private getEffectiveGroundRadius(): number {
+    return clamp(GROUND_RADIUS_M * this.qualityRadiusScale, 42, 82);
+  }
+
   private scanNeededCells(px: number, pz: number): void {
-    const nearR = this.getEffectiveNearRadius();
-    const nearKeepR = nearR + NEAR_CELL_M * 1.15;
+    const streamR = this.undergrowthOnly ? this.getEffectiveGroundRadius() + 8 : this.getEffectiveNearRadius();
+    const keepR = streamR + NEAR_CELL_M * 1.1;
 
     for (const [k, c] of this.nearCells.entries()) {
-      if (Math.hypot(c.cx - px, c.cz - pz) > nearKeepR) {
+      if (Math.hypot(c.cx - px, c.cz - pz) > keepR) {
         this.nearCells.delete(k);
         this.packDirty = true;
       }
     }
 
-    const gx0 = Math.floor((px - nearR) / NEAR_CELL_M);
-    const gx1 = Math.floor((px + nearR) / NEAR_CELL_M);
-    const gz0 = Math.floor((pz - nearR) / NEAR_CELL_M);
-    const gz1 = Math.floor((pz + nearR) / NEAR_CELL_M);
+    const gx0 = Math.floor((px - streamR) / NEAR_CELL_M);
+    const gx1 = Math.floor((px + streamR) / NEAR_CELL_M);
+    const gz0 = Math.floor((pz - streamR) / NEAR_CELL_M);
+    const gz1 = Math.floor((pz + streamR) / NEAR_CELL_M);
     for (let gz = gz0; gz <= gz1; gz++) {
       for (let gx = gx0; gx <= gx1; gx++) {
         const cx = (gx + 0.5) * NEAR_CELL_M;
         const cz = (gz + 0.5) * NEAR_CELL_M;
         const d = Math.hypot(cx - px, cz - pz);
-        if (d > nearR + NEAR_CELL_M * 0.6) continue;
+        if (d > streamR + NEAR_CELL_M * 0.6) continue;
         const k = `near:${gx},${gz}`;
         const existingCell = this.nearCells.get(k);
         if ((existingCell && !existingCell.stale) || this.buildQueuedKeys.has(k)) continue;
@@ -1002,24 +1182,31 @@ export class VegetationSystem {
     this.resetBucket(this.nearFerns);
     this.resetBucket(this.nearGrass);
     this.resetBucket(this.nearTallGrass);
+    this.resetBucket(this.nearDryTufts);
     this.resetBucket(this.nearWildflowers);
+    this.resetBucket(this.nearWildflowersCool);
+    this.resetBucket(this.nearStones);
+    this.resetBucket(this.nearReeds);
+    this.resetBucket(this.nearSedges);
+    this.resetBucket(this.nearSaplingsConifer);
+    this.resetBucket(this.nearSaplingsBroad);
     this.resetBucket(this.nearMushrooms);
 
     camera.updateMatrixWorld();
     _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _frustum.setFromProjectionMatrix(_projScreen);
 
-    const nearR = this.getEffectiveNearRadius();
+    const streamR = this.undergrowthOnly ? this.getEffectiveGroundRadius() + 8 : this.getEffectiveNearRadius();
     const maxNearTrees = this.cfg.MAX_NEAR_TREES;
 
-    // Order near cells nearest-first so instance cap keeps the closest canopy crisp
+    // Order near cells nearest-first so instance cap keeps the closest canopy & ground cover crisp
     const visibleNear: Array<{ cell: CachedCell; distSq: number }> = [];
     for (const c of this.nearCells.values()) {
       const dx = c.cx - px;
       const dz = c.cz - pz;
       const dSq = dx * dx + dz * dz;
-      if (dSq > (nearR + NEAR_CELL_M * 0.85) ** 2) continue;
-      if (dSq > 80 * 80) {
+      if (dSq > (streamR + NEAR_CELL_M * 0.85) ** 2) continue;
+      if (dSq > 64 * 64) {
         _sphere.set(_pos.set(c.cx, c.cy, c.cz), c.radius);
         if (!_frustum.intersectsSphere(_sphere)) continue;
       }
@@ -1056,7 +1243,14 @@ export class VegetationSystem {
       undergrowthUsed += this.appendBucket(this.nearFerns, c.ferns);
       undergrowthUsed += this.appendBucket(this.nearGrass, c.grass);
       undergrowthUsed += this.appendBucket(this.nearTallGrass, c.tallGrass);
+      undergrowthUsed += this.appendBucket(this.nearDryTufts, c.dryTufts);
       undergrowthUsed += this.appendBucket(this.nearWildflowers, c.wildflowers);
+      undergrowthUsed += this.appendBucket(this.nearWildflowersCool, c.wildflowersCool);
+      undergrowthUsed += this.appendBucket(this.nearStones, c.stones);
+      undergrowthUsed += this.appendBucket(this.nearReeds, c.reeds);
+      undergrowthUsed += this.appendBucket(this.nearSedges, c.sedges);
+      undergrowthUsed += this.appendBucket(this.nearSaplingsConifer, c.saplingsConifer);
+      undergrowthUsed += this.appendBucket(this.nearSaplingsBroad, c.saplingsBroad);
       undergrowthUsed += this.appendBucket(this.nearMushrooms, c.mushrooms);
     }
 
@@ -1074,7 +1268,14 @@ export class VegetationSystem {
     this.finalizeBucket(this.nearFerns);
     this.finalizeBucket(this.nearGrass);
     this.finalizeBucket(this.nearTallGrass);
+    this.finalizeBucket(this.nearDryTufts);
     this.finalizeBucket(this.nearWildflowers);
+    this.finalizeBucket(this.nearWildflowersCool);
+    this.finalizeBucket(this.nearStones);
+    this.finalizeBucket(this.nearReeds);
+    this.finalizeBucket(this.nearSedges);
+    this.finalizeBucket(this.nearSaplingsConifer);
+    this.finalizeBucket(this.nearSaplingsBroad);
     this.finalizeBucket(this.nearMushrooms);
 
     this.activeCounts = {
@@ -1096,6 +1297,7 @@ export class VegetationSystem {
     this.uniforms.uWindStrength.value = weather.windSpeed;
     this.uniforms.uCameraPos.value.copy(camera.position);
     this.uniforms.uNearRadius.value = this.getEffectiveNearRadius();
+    this.uniforms.uGroundRadius.value = this.getEffectiveGroundRadius();
 
     if (!isTerrain || !this.cfg.ENABLE_DENSE_FOREST) {
       this.group.visible = false;
@@ -1192,6 +1394,8 @@ export class VegetationSystem {
   clear(): void {
     this.fields.clear();
     this.lastFieldHit = null;
+    this.groundContextProvider = null;
+    this.mapSeed = 0;
     this.invalidateCells();
     this.activeCounts = { nearTrees: 0, midClumps: 0, undergrowth: 0 };
   }
@@ -1212,7 +1416,14 @@ export class VegetationSystem {
     this.disposeBucket(this.nearFerns);
     this.disposeBucket(this.nearGrass);
     this.disposeBucket(this.nearTallGrass);
+    this.disposeBucket(this.nearDryTufts);
     this.disposeBucket(this.nearWildflowers);
+    this.disposeBucket(this.nearWildflowersCool);
+    this.disposeBucket(this.nearStones);
+    this.disposeBucket(this.nearReeds);
+    this.disposeBucket(this.nearSedges);
+    this.disposeBucket(this.nearSaplingsConifer);
+    this.disposeBucket(this.nearSaplingsBroad);
     this.disposeBucket(this.nearMushrooms);
     this.cardGeo.dispose();
     this.trunkGeo.dispose();
@@ -1229,7 +1440,14 @@ export class VegetationSystem {
     this.fernMat.dispose();
     this.grassMat.dispose();
     this.tallGrassMat.dispose();
+    this.dryTuftMat.dispose();
     this.wildflowerMat.dispose();
+    this.wildflowerCoolMat.dispose();
+    this.stoneMat.dispose();
+    this.reedMat.dispose();
+    this.sedgeMat.dispose();
+    this.saplingConiferMat.dispose();
+    this.saplingBroadMat.dispose();
     this.mushroomMat.dispose();
     this.coniferDepth.dispose();
     this.broadDepth.dispose();

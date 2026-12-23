@@ -22,15 +22,16 @@ export interface ForestOptions {
   quality: OptionsPresetState;
   fullTreeDistM: number;      // 60 .. 250
   billboardDistM: number;     // 200 .. 900
-  farForestDistM: number;     // 800 .. 5000
+  farForestDistM: number;     // 800 .. 8000
   undergrowthDensity: number; // 0.0 .. 1.5
 }
 
 export interface GraphicsOptions {
-  viewDistanceM: number;        // 800 .. 5000
+  viewDistanceM: number;        // 800 .. 8000
   shadows: ShadowOption;
   resolution: ResolutionOption;
   showFps: boolean;
+  outsideLandscape: boolean;
 }
 
 export interface Ps1Options {
@@ -55,25 +56,30 @@ export interface GameOptions {
   controls: ControlsOptions;
 }
 
-const STORAGE_KEY = 'rtw_psx_options_v2';
+const STORAGE_KEY = 'rtw_psx_options_v3';
+const LEGACY_V2_KEY = 'rtw_psx_options_v2';
+
+/** Keeps default fog start at ~800 m for the 6600 m default view distance (~2x farther than 400/3300 m). */
+export const FOG_START_RATIO = 800 / 6600;
+export const MAX_VIEW_DISTANCE_M = 8000;
 
 export const FOREST_PRESETS: Record<OptionsPreset, Omit<ForestOptions, 'quality'>> = {
   low: {
     fullTreeDistM: 100,
     billboardDistM: 320,
-    farForestDistM: 1800,
+    farForestDistM: 3600,
     undergrowthDensity: 0.45,
   },
   medium: {
     fullTreeDistM: 150,
     billboardDistM: 500,
-    farForestDistM: 3400,
+    farForestDistM: 6600,
     undergrowthDensity: 1.0,
   },
   high: {
     fullTreeDistM: 210,
     billboardDistM: 720,
-    farForestDistM: 4600,
+    farForestDistM: 8000,
     undergrowthDensity: 1.35,
   },
 };
@@ -82,28 +88,31 @@ export const PRESET_OPTIONS: Record<OptionsPreset, Pick<GameOptions, 'forest' | 
   low: {
     forest: { quality: 'low', ...FOREST_PRESETS.low },
     graphics: {
-      viewDistanceM: 1800,
+      viewDistanceM: 3600,
       shadows: 'off',
       resolution: '400x225',
       showFps: false,
+      outsideLandscape: true,
     },
   },
   medium: {
     forest: { quality: 'medium', ...FOREST_PRESETS.medium },
     graphics: {
-      viewDistanceM: 3300,
+      viewDistanceM: 6600,
       shadows: 'blob',
       resolution: '640x360',
       showFps: false,
+      outsideLandscape: true,
     },
   },
   high: {
     forest: { quality: 'high', ...FOREST_PRESETS.high },
     graphics: {
-      viewDistanceM: 4500,
+      viewDistanceM: 8000,
       shadows: 'real',
       resolution: '960x540',
       showFps: false,
+      outsideLandscape: true,
     },
   },
 };
@@ -125,10 +134,11 @@ export function createDefaultOptions(): GameOptions {
       ...FOREST_PRESETS.medium,
     },
     graphics: {
-      viewDistanceM: 3300,
+      viewDistanceM: 6600,
       shadows: 'blob',
       resolution: '640x360',
       showFps: false,
+      outsideLandscape: true,
     },
     ps1: {
       enabled: true,
@@ -166,6 +176,7 @@ export function applyPreset(current: GameOptions, preset: OptionsPreset): GameOp
     graphics: {
       ...p.graphics,
       showFps: current.graphics.showFps,
+      outsideLandscape: current.graphics.outsideLandscape,
     },
     ps1: { ...current.ps1 },
     controls: { ...current.controls },
@@ -214,53 +225,80 @@ export function resolveResolutionSize(
   return { w: Number(wStr) || 640, h: Number(hStr) || 360 };
 }
 
+function parseStoredOptions(raw: string, def: GameOptions, migrateV2Defaults: boolean): GameOptions {
+  const parsed = JSON.parse(raw) as Partial<GameOptions>;
+  const pic = parsed.picture;
+  const fo = parsed.forest;
+  const gr = parsed.graphics;
+  const ps = parsed.ps1;
+  const ct = parsed.controls;
+
+  let farForest = fo?.farForestDistM;
+  let viewDist = gr?.viewDistanceM;
+  if (migrateV2Defaults) {
+    // Upgrade untouched old preset defaults to the new doubled fog/view distance while keeping custom values
+    if (farForest === 1800) farForest = 3600;
+    else if (farForest === 3400) farForest = 6600;
+    else if (farForest === 4600) farForest = 8000;
+
+    if (viewDist === 1800) viewDist = 3600;
+    else if (viewDist === 3300) viewDist = 6600;
+    else if (viewDist === 4500) viewDist = 8000;
+  }
+
+  return {
+    preset: isPresetState(parsed.preset) ? parsed.preset : def.preset,
+    picture: {
+      exposure: clampNum(pic?.exposure, 0.6, 1.6, def.picture.exposure),
+      saturation: clampNum(pic?.saturation, 0.5, 1.8, def.picture.saturation),
+      ambient: clampNum(pic?.ambient, 0.4, 1.8, def.picture.ambient),
+      sun: clampNum(pic?.sun, 0.4, 1.8, def.picture.sun),
+      fog: clampNum(pic?.fog, 0.3, 2.0, def.picture.fog),
+      clouds: clampNum(pic?.clouds, 0.0, 1.0, def.picture.clouds),
+      timeHour: clampNum(pic?.timeHour, 0.0, 24.0, def.picture.timeHour),
+    },
+    forest: {
+      quality: isPresetState(fo?.quality) ? fo.quality : def.forest.quality,
+      fullTreeDistM: clampNum(fo?.fullTreeDistM, 60, 250, def.forest.fullTreeDistM),
+      billboardDistM: clampNum(fo?.billboardDistM, 200, 900, def.forest.billboardDistM),
+      farForestDistM: clampNum(farForest, 800, MAX_VIEW_DISTANCE_M, def.forest.farForestDistM),
+      undergrowthDensity: clampNum(fo?.undergrowthDensity, 0.0, 1.5, def.forest.undergrowthDensity),
+    },
+    graphics: {
+      viewDistanceM: clampNum(viewDist, 800, MAX_VIEW_DISTANCE_M, def.graphics.viewDistanceM),
+      shadows: isShadow(gr?.shadows) ? gr.shadows : def.graphics.shadows,
+      resolution: isResolution(gr?.resolution) ? gr.resolution : def.graphics.resolution,
+      showFps: typeof gr?.showFps === 'boolean' ? gr.showFps : def.graphics.showFps,
+      outsideLandscape: typeof gr?.outsideLandscape === 'boolean' ? gr.outsideLandscape : def.graphics.outsideLandscape,
+    },
+    ps1: {
+      enabled: typeof ps?.enabled === 'boolean' ? ps.enabled : def.ps1.enabled,
+      ditherStrength: clampNum(ps?.ditherStrength, 0.0, 1.0, def.ps1.ditherStrength),
+      colorDepthBits: Math.round(clampNum(ps?.colorDepthBits, 4, 8, def.ps1.colorDepthBits)),
+      vertexSnap: typeof ps?.vertexSnap === 'boolean' ? ps.vertexSnap : def.ps1.vertexSnap,
+      affineWarp: typeof ps?.affineWarp === 'boolean' ? ps.affineWarp : def.ps1.affineWarp,
+    },
+    controls: {
+      mouseSensitivity: clampNum(ct?.mouseSensitivity, 0.3, 2.5, def.controls.mouseSensitivity),
+      volume: clampNum(ct?.volume, 0.0, 1.0, def.controls.volume),
+    },
+  };
+}
+
 export function loadOptions(): GameOptions {
   const def = createDefaultOptions();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<GameOptions>;
-      const pic = parsed.picture;
-      const fo = parsed.forest;
-      const gr = parsed.graphics;
-      const ps = parsed.ps1;
-      const ct = parsed.controls;
-      return {
-        preset: isPresetState(parsed.preset) ? parsed.preset : def.preset,
-        picture: {
-          exposure: clampNum(pic?.exposure, 0.6, 1.6, def.picture.exposure),
-          saturation: clampNum(pic?.saturation, 0.5, 1.8, def.picture.saturation),
-          ambient: clampNum(pic?.ambient, 0.4, 1.8, def.picture.ambient),
-          sun: clampNum(pic?.sun, 0.4, 1.8, def.picture.sun),
-          fog: clampNum(pic?.fog, 0.3, 2.0, def.picture.fog),
-          clouds: clampNum(pic?.clouds, 0.0, 1.0, def.picture.clouds),
-          timeHour: clampNum(pic?.timeHour, 0.0, 24.0, def.picture.timeHour),
-        },
-        forest: {
-          quality: isPresetState(fo?.quality) ? fo.quality : def.forest.quality,
-          fullTreeDistM: clampNum(fo?.fullTreeDistM, 60, 250, def.forest.fullTreeDistM),
-          billboardDistM: clampNum(fo?.billboardDistM, 200, 900, def.forest.billboardDistM),
-          farForestDistM: clampNum(fo?.farForestDistM, 800, 5000, def.forest.farForestDistM),
-          undergrowthDensity: clampNum(fo?.undergrowthDensity, 0.0, 1.5, def.forest.undergrowthDensity),
-        },
-        graphics: {
-          viewDistanceM: clampNum(gr?.viewDistanceM, 800, 5000, def.graphics.viewDistanceM),
-          shadows: isShadow(gr?.shadows) ? gr.shadows : def.graphics.shadows,
-          resolution: isResolution(gr?.resolution) ? gr.resolution : def.graphics.resolution,
-          showFps: typeof gr?.showFps === 'boolean' ? gr.showFps : def.graphics.showFps,
-        },
-        ps1: {
-          enabled: typeof ps?.enabled === 'boolean' ? ps.enabled : def.ps1.enabled,
-          ditherStrength: clampNum(ps?.ditherStrength, 0.0, 1.0, def.ps1.ditherStrength),
-          colorDepthBits: Math.round(clampNum(ps?.colorDepthBits, 4, 8, def.ps1.colorDepthBits)),
-          vertexSnap: typeof ps?.vertexSnap === 'boolean' ? ps.vertexSnap : def.ps1.vertexSnap,
-          affineWarp: typeof ps?.affineWarp === 'boolean' ? ps.affineWarp : def.ps1.affineWarp,
-        },
-        controls: {
-          mouseSensitivity: clampNum(ct?.mouseSensitivity, 0.3, 2.5, def.controls.mouseSensitivity),
-          volume: clampNum(ct?.volume, 0.0, 1.0, def.controls.volume),
-        },
-      };
+      return parseStoredOptions(raw, def, false);
+    }
+
+    // One-time migration from v2 options key: keeps custom tweaks while doubling untouched default fog/view distance
+    const legacyV2 = localStorage.getItem(LEGACY_V2_KEY);
+    if (legacyV2) {
+      const migrated = parseStoredOptions(legacyV2, def, true);
+      saveOptions(migrated);
+      return migrated;
     }
 
     // One-time migration from legacy v1 options key if present

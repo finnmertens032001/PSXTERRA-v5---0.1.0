@@ -18,6 +18,7 @@ import { LowResTarget } from './style/renderTarget';
 import { createTexturePack } from './textures/pack';
 import { HeightSampler } from './terrain/heightSampler';
 import { HeightfieldWorld } from './terrain/heightfieldWorld';
+import { OuterLandscapeRenderer } from './terrain/outerLandscapeRenderer';
 import {
   BIOME_FOREST,
   BIOME_GRASS,
@@ -28,13 +29,14 @@ import {
 import { saveMapToDb } from './storage/mapStore';
 import {
   cloneOptions,
+  FOG_START_RATIO,
   loadOptions,
   resolveResolutionSize,
   saveOptions,
   type GameOptions,
 } from './storage/optionsStore';
 import { LightPool } from './world/lightPool';
-import { estimateTreeLineM, FOREST_TYPE_NONE, type ForestTypeCode } from './world/biomeEcology';
+import { computeBiomeSeed, estimateTreeLineM, FOREST_TYPE_NONE, type ForestTypeCode } from './world/biomeEcology';
 import {
   BIOME_TELEPORT_OPTIONS,
   findBiomeTeleportTarget,
@@ -46,6 +48,7 @@ import {
   type SunnyGladeSite,
 } from './world/sunnyGlade';
 import { UnderwaterFx } from './world/underwaterFx';
+import { WorldBorder } from './world/worldBorder';
 import { WorldManager } from './world/worldManager';
 import { PlayerControls } from './player/controls';
 import { stepPlayer, type ForestCollisionEnv, type PlayerState } from './player/collision';
@@ -99,7 +102,7 @@ const fog = new THREE.Fog(CONFIG.FOG_COLOR, CONFIG.FOG_START_M, CONFIG.FOG_END_M
 scene.background = new THREE.Color(CONFIG.FOG_COLOR);
 scene.fog = fog;
 
-const camera = new THREE.PerspectiveCamera(68, CONFIG.INTERNAL_W / CONFIG.INTERNAL_H, 0.3, 16000);
+const camera = new THREE.PerspectiveCamera(68, CONFIG.INTERNAL_W / CONFIG.INTERNAL_H, 0.55, 26000);
 camera.rotation.order = 'YXZ';
 
 const hemi = new THREE.HemisphereLight(0x9ab8e0, 0x6a6a4a, 0.84);
@@ -130,6 +133,11 @@ const heightfieldWorld = new HeightfieldWorld(
   tex.foliage,
 );
 heightfieldWorld.setVisible(false);
+
+const BORDER_PAD_M = 0.8;
+const outerLandscape = new OuterLandscapeRenderer(scene, sharedUniforms, tex.foliage);
+outerLandscape.setVisible(false);
+const worldBorder = new WorldBorder(scene);
 
 const world = new WorldManager(scene, sampler, tex, CONFIG);
 sharedUniforms.uCloudShadowTex.value = world.sky.getCloudShadowTex();
@@ -345,6 +353,20 @@ function buildBiomeSearchEnv(): BiomeSearchEnv {
             0,
             loaded.gridSize - 1,
           );
+          const eco = loaded.ecology;
+          if (eco && eco.warpedBiomeMask.length === eco.size * eco.size) {
+            const ex = clamp(
+              Math.round(((x + loaded.halfM) / loaded.sizeM) * (eco.size - 1)),
+              0,
+              eco.size - 1,
+            );
+            const ez = clamp(
+              Math.round(((z + loaded.halfM) / loaded.sizeM) * (eco.size - 1)),
+              0,
+              eco.size - 1,
+            );
+            return eco.warpedBiomeMask[ez * eco.size + ex] as BiomeCode;
+          }
           return loaded.biomeMask[gz * loaded.gridSize + gx] as BiomeCode;
         }
       : undefined,
@@ -499,6 +521,7 @@ function applyOptions(opts: GameOptions, meta?: OptionsChangeMeta): void {
 
   // Graphics
   CONFIG.FOG_END_M = userOptions.graphics.viewDistanceM;
+  CONFIG.FOG_START_M = Math.round(userOptions.graphics.viewDistanceM * FOG_START_RATIO);
   const shadowMap: Record<GameOptions['graphics']['shadows'], ShadowMode> = {
     off: 'OFF',
     blob: 'BLOB',
@@ -519,6 +542,7 @@ function applyOptions(opts: GameOptions, meta?: OptionsChangeMeta): void {
   camera.aspect = lowRes.width / lowRes.height;
   camera.updateProjectionMatrix();
 
+  outerLandscape.setVisible(userOptions.graphics.outsideLandscape);
   fpsReadout.classList.toggle('hidden', !userOptions.graphics.showFps || appScreen !== 'game');
 
   // PS1 filter
@@ -663,6 +687,9 @@ function unloadActiveWorld(): void {
   syncGladeUniforms([]);
   heightfieldWorld.clear();
   heightfieldWorld.setVisible(false);
+  outerLandscape.clear();
+  outerLandscape.setVisible(false);
+  worldBorder.clear();
   mapGenerator.releaseWorker();
   currentMapData = null;
   currentMapMeta = null;
@@ -721,14 +748,51 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
 
   const forestField = heightfieldWorld.loadMap(data, CONFIG);
   heightfieldWorld.setVisible(true);
+  outerLandscape.load(data.outerLandscape);
+  outerLandscape.setVisible(userOptions.graphics.outsideLandscape);
+  worldBorder.build(data, BORDER_PAD_M);
   world.setWaterSampleProvider(() => heightfieldWorld.getWaterSamples());
+  const treeLineM = estimateTreeLineM(data.params.lat);
+  const mapSeed = computeBiomeSeed(data.params.lat, data.params.lon);
+  const eco = data.ecology;
+  const hasEcoMask = !!(eco && eco.warpedBiomeMask.length === eco.size * eco.size);
+  const gridN = data.gridSize;
+  const hasBankMask = data.bankMask && data.bankMask.length === gridN * gridN;
+  const hasBankWeight = data.bankWeight && data.bankWeight.length === gridN * gridN;
+
   world.vegetation.setWaterExclusion((wx, wz) => heightfieldWorld.getWaterSignedDistance(wx, wz), 5);
   world.vegetation.setChunkField('hf', -data.halfM, -data.halfM, data.sizeM, forestField);
+  world.vegetation.setGroundContext(mapSeed, (wx, wz, out) => {
+    const u = clamp((wx + data.halfM) / data.sizeM, 0, 1);
+    const v = clamp((wz + data.halfM) / data.sizeM, 0, 1);
+    if (hasEcoMask && eco) {
+      const ex = clamp(Math.round(u * (eco.size - 1)), 0, eco.size - 1);
+      const ez = clamp(Math.round(v * (eco.size - 1)), 0, eco.size - 1);
+      out.biomeCode = eco.warpedBiomeMask[ez * eco.size + ex];
+    } else {
+      const gx = clamp(Math.round(u * (gridN - 1)), 0, gridN - 1);
+      const gz = clamp(Math.round(v * (gridN - 1)), 0, gridN - 1);
+      out.biomeCode = data.biomeMask[gz * gridN + gx];
+    }
+    const bx = clamp(Math.round(u * (gridN - 1)), 0, gridN - 1);
+    const bz = clamp(Math.round(v * (gridN - 1)), 0, gridN - 1);
+    const bi = bz * gridN + bx;
+    out.bankCode = hasBankMask ? data.bankMask[bi] : 0;
+    out.bankWeight = hasBankWeight ? data.bankWeight[bi] / 255 : 0;
+    const wDist = heightfieldWorld.getWaterSignedDistance(wx, wz);
+    out.waterDistM = wDist;
+    const slope = computeTerrainSlopeDeg(wx, wz);
+    out.slopeDeg = slope;
+    const elev = sampler.heightAt(wx, wz) ?? data.minElev;
+    out.altRatio = clamp((elev - data.minElev) / Math.max(100, treeLineM - data.minElev), 0, 1.5);
+    const waterWet = wDist < 42 ? clamp(1 - wDist / 42, 0, 1) * 0.55 : 0;
+    const slopeDry = clamp((slope - 14) / 36, 0, 0.35);
+    out.moisture = clamp(0.42 + waterWet - slopeDry, 0, 1);
+  });
 
   if (data.sunnyGlades !== undefined) {
     syncGladeUniforms(data.sunnyGlades);
   } else {
-    const treeLineM = estimateTreeLineM(data.params.lat);
     const organicGlades = findSunnyGladeSites({
       halfM: data.halfM,
       seedLat: data.params.lat,
@@ -740,6 +804,13 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
       isForestOrGrass: (x, z) => {
         const gx = clamp(Math.round(((x + data.halfM) / data.sizeM) * (data.gridSize - 1)), 0, data.gridSize - 1);
         const gz = clamp(Math.round(((z + data.halfM) / data.sizeM) * (data.gridSize - 1)), 0, data.gridSize - 1);
+        const eco = data.ecology;
+        if (eco && eco.warpedBiomeMask.length === eco.size * eco.size) {
+          const ex = clamp(Math.round(((x + data.halfM) / data.sizeM) * (eco.size - 1)), 0, eco.size - 1);
+          const ez = clamp(Math.round(((z + data.halfM) / data.sizeM) * (eco.size - 1)), 0, eco.size - 1);
+          const b = eco.warpedBiomeMask[ez * eco.size + ex];
+          return b === BIOME_FOREST || b === BIOME_GRASS;
+        }
         const b = data.biomeMask[gz * data.gridSize + gx];
         return b === BIOME_FOREST || b === BIOME_GRASS;
       },
@@ -918,7 +989,7 @@ function renderWorldFrame(dtSim: number): void {
     ? clamp((wf.forestCover - 0.30) / 0.60, 0, 1) * canopyHeightFade
     : 0;
 
-  fog.color.setHex(pal.fog).lerp(_forestFogTint, canopyDim * 0.42 * (1 - wf.celestial.nightFactor * 0.6));
+  fog.color.setHex(pal.horizon).lerp(_forestFogTint, canopyDim * 0.42 * (1 - wf.celestial.nightFactor * 0.6));
   const baseFogNear = CONFIG.FOG_START_M / fogScale;
   const baseFogFar = CONFIG.FOG_END_M / fogScale;
   fog.near = baseFogNear * (1 - canopyDim * 0.72);
@@ -991,6 +1062,13 @@ function renderWorldFrame(dtSim: number): void {
     }
   }
 
+  sharedUniforms.uFogColor.value.copy(fog.color);
+  sharedUniforms.uFogStart.value = fog.near;
+  sharedUniforms.uFogEnd.value = fog.far;
+  heightfieldWorld.setBorderFogColor(fog.color);
+  outerLandscape.update(dtSim);
+  worldBorder.update(_playerVec, elapsed);
+
   sharedUniforms.uCloudShadowOffset.value.copy(world.sky.getCloudShadowOffset());
   sharedUniforms.uCloudCoverage.value = wf.weather.cloudCoverage;
   sharedUniforms.uCloudShadowsOn.value = CONFIG.ENABLE_CLOUDS && CONFIG.ENABLE_CLOUD_SHADOWS ? 1.0 : 0.0;
@@ -1057,8 +1135,9 @@ function tick(): void {
   elapsed += dt;
   smoothedFps = smoothedFps * 0.9 + (1 / dt) * 0.1;
 
-  stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv, _waterQuery);
-  heightfieldWorld.clampToWorldBorder(player);
+  const loadedForBounds = heightfieldWorld.loadedMap;
+  const worldBounds = loadedForBounds ? { halfM: loadedForBounds.halfM, padM: BORDER_PAD_M } : undefined;
+  stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv, _waterQuery, worldBounds);
   heightfieldWorld.update(player.x, player.z, dt);
 
   renderWorldFrame(dt);
@@ -1097,6 +1176,8 @@ window.addEventListener('beforeunload', () => {
   world.dispose();
   lightPool.dispose();
   heightfieldWorld.dispose();
+  outerLandscape.dispose();
+  worldBorder.dispose();
   underwaterFx.dispose();
   audio.dispose();
   tex.dispose();

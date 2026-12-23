@@ -46,6 +46,9 @@ export interface FoliageTextureSet {
   grassTuft: THREE.CanvasTexture;
   tallGrass: THREE.CanvasTexture;
   wildflower: THREE.CanvasTexture;
+  wildflowerCool: THREE.CanvasTexture;
+  dryTuft: THREE.CanvasTexture;
+  stone: THREE.CanvasTexture;
   mushroom: THREE.CanvasTexture;
   shoreReed: THREE.CanvasTexture;
   sedge: THREE.CanvasTexture;
@@ -706,6 +709,158 @@ function buildWildflowerTexture(): THREE.CanvasTexture {
   return makeNearestTexture(canvas, false, true);
 }
 
+/** Cool-toned wildflower cluster (muted lavender & soft dusty cornflower on olive-green stems). */
+function buildWildflowerCoolTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 22; i++) {
+    const r1 = hash1D(i * 23, 3301);
+    const r2 = hash1D(i * 41, 3313);
+    const x0 = w * (0.12 + r1 * 0.76);
+    const lean = (r2 - 0.5) * w * 0.34;
+    const tipY = h * (0.30 + (1 - r2) * 0.34);
+    ctx.fillStyle = r1 > 0.72 ? 'rgb(88,112,50)' : r1 > 0.32 ? 'rgb(60,84,38)' : 'rgb(40,62,28)';
+    ctx.beginPath();
+    ctx.moveTo(x0 - 6, h);
+    ctx.quadraticCurveTo(x0 + lean * 0.4, h * 0.64, x0 + lean, tipY);
+    ctx.quadraticCurveTo(x0 + lean * 0.4 + 6, h * 0.66, x0 + 6, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+  for (let i = 0; i < 11; i++) {
+    const r1 = hash1D(i * 31, 3347);
+    const r2 = hash1D(i * 47, 3361);
+    const r3 = hash1D(i * 67, 3371);
+    const x0 = w * (0.14 + r1 * 0.72);
+    const fx = x0 + (r2 - 0.5) * 30;
+    const fy = h * (0.18 + r3 * 0.44);
+    ctx.strokeStyle = 'rgb(68,94,42)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(x0, h);
+    ctx.quadraticCurveTo((x0 + fx) * 0.5, (h + fy) * 0.5, fx, fy);
+    ctx.stroke();
+    // Muted dusty lavender & soft cornflower-blue blossoms (no bright red/orange)
+    const isBlue = r1 > 0.52;
+    const petalCol = isBlue ? 'rgb(142,158,196)' : 'rgb(176,160,192)';
+    const petalR = 5.5 + r3 * 4;
+    const petals = 5;
+    ctx.fillStyle = petalCol;
+    for (let p = 0; p < petals; p++) {
+      const a = (p / petals) * Math.PI * 2 + r2;
+      ctx.beginPath();
+      ctx.ellipse(fx + Math.cos(a) * petalR, fy + Math.sin(a) * petalR * 0.85, petalR * 0.72, petalR * 0.48, a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = isBlue ? 'rgb(186,178,132)' : 'rgb(194,174,118)';
+    ctx.beginPath();
+    ctx.arc(fx, fy, petalR * 0.42, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const { canvas, ctx: outCtx } = makeCanvas(out, out);
+  const src = hi.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const img = outCtx.createImageData(out, out);
+  const dst = img.data;
+  for (let y = 0; y < out; y++) {
+    const sy = Math.min(h - 1, y * 4);
+    for (let x = 0; x < out; x++) {
+      const sx = Math.min(w - 1, x * 4);
+      const si = (sy * w + sx) * 4;
+      const di = (y * out + x) * 4;
+      dst[di] = src[si];
+      dst[di + 1] = src[si + 1];
+      dst[di + 2] = src[si + 2];
+      dst[di + 3] = src[si + 3] >= 128 ? 255 : 0;
+    }
+  }
+  outCtx.putImageData(img, 0, 0);
+  return makeNearestTexture(canvas, false, true);
+}
+
+/** Muted dry straw/ochre grass tuft for open meadows, dry heath, rock edges, and alpine benches. */
+function buildDryTuftTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 30; i++) {
+    const r1 = hash1D(i * 17, 3511);
+    const r2 = hash1D(i * 37, 3529);
+    const x0 = w * (0.14 + r1 * 0.72);
+    const lean = (r2 - 0.5) * w * 0.48;
+    const tipY = h * (0.20 + Math.abs(r2 - 0.5) * 0.65);
+    ctx.fillStyle =
+      r1 > 0.70
+        ? 'rgb(138,126,76)'
+        : r1 > 0.35
+          ? 'rgb(112,102,58)'
+          : 'rgb(84,78,44)';
+    ctx.beginPath();
+    ctx.moveTo(x0 - 8, h);
+    ctx.quadraticCurveTo(x0 + lean * 0.35, h * 0.58, x0 + lean, tipY);
+    ctx.quadraticCurveTo(x0 + lean * 0.35 + 7, h * 0.62, x0 + 8, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+  return downscaleAlphaCut(hi, out, out);
+}
+
+/** Small muted mossy fieldstone card for meadows, forest edges, and rocky slopes. */
+function buildStoneTexture(): THREE.CanvasTexture {
+  const out = 48;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  // Base darker grey-brown rounded rock cluster
+  const stones = [
+    { cx: w * 0.50, cy: h * 0.72, rx: w * 0.34, ry: h * 0.25 },
+    { cx: w * 0.28, cy: h * 0.82, rx: w * 0.16, ry: h * 0.13 },
+  ];
+  for (const s of stones) {
+    ctx.fillStyle = 'rgb(76,74,68)';
+    ctx.beginPath();
+    ctx.ellipse(s.cx, s.cy, s.rx, s.ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgb(108,104,96)';
+    ctx.beginPath();
+    ctx.ellipse(s.cx - s.rx * 0.12, s.cy - s.ry * 0.22, s.rx * 0.78, s.ry * 0.66, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgb(134,130,120)';
+    ctx.beginPath();
+    ctx.ellipse(s.cx - s.rx * 0.24, s.cy - s.ry * 0.42, s.rx * 0.46, s.ry * 0.34, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+    // Subtle desaturated moss speckling on top
+    ctx.fillStyle = 'rgb(78,94,54)';
+    for (let m = 0; m < 8; m++) {
+      const r1 = hash1D(m * 19, 3701);
+      const r2 = hash1D(m * 29, 3719);
+      ctx.beginPath();
+      ctx.ellipse(s.cx + (r1 - 0.5) * s.rx * 0.9, s.cy - s.ry * (0.28 + r2 * 0.42), 10, 6, r1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  const { canvas, ctx: outCtx } = makeCanvas(out, out);
+  const src = hi.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const img = outCtx.createImageData(out, out);
+  const dst = img.data;
+  for (let y = 0; y < out; y++) {
+    const sy = Math.min(h - 1, y * 4);
+    for (let x = 0; x < out; x++) {
+      const sx = Math.min(w - 1, x * 4);
+      const si = (sy * w + sx) * 4;
+      const di = (y * out + x) * 4;
+      dst[di] = src[si];
+      dst[di + 1] = src[si + 1];
+      dst[di + 2] = src[si + 2];
+      dst[di + 3] = src[si + 3] >= 128 ? 255 : 0;
+    }
+  }
+  outCtx.putImageData(img, 0, 0);
+  return makeNearestTexture(canvas, false, true);
+}
+
 function buildMushroomTexture(): THREE.CanvasTexture {
   const out = 48;
   const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
@@ -960,6 +1115,9 @@ export function createFoliageTextures(): FoliageTextureSet {
   const grassTuft = buildGrassTuftTexture();
   const tallGrass = buildTallGrassTexture();
   const wildflower = buildWildflowerTexture();
+  const wildflowerCool = buildWildflowerCoolTexture();
+  const dryTuft = buildDryTuftTexture();
+  const stone = buildStoneTexture();
   const mushroom = buildMushroomTexture();
   const shoreReed = buildShoreReedTexture();
   const sedge = buildSedgeTexture();
@@ -991,6 +1149,9 @@ export function createFoliageTextures(): FoliageTextureSet {
     grassTuft,
     tallGrass,
     wildflower,
+    wildflowerCool,
+    dryTuft,
+    stone,
     mushroom,
     shoreReed,
     sedge,
@@ -1013,6 +1174,9 @@ export function createFoliageTextures(): FoliageTextureSet {
       grassTuft.dispose();
       tallGrass.dispose();
       wildflower.dispose();
+      wildflowerCool.dispose();
+      dryTuft.dispose();
+      stone.dispose();
       mushroom.dispose();
       shoreReed.dispose();
       sedge.dispose();
