@@ -27,5 +27,10 @@ export function createBarkTexture(): THREE.CanvasTexture {
   }
   applyGrime(d, w, h, 1319, 0.32);
   ctx.putImageData(img, 0, 0);
-  return finalizePixelTexture(canvas, ctx, WOOD_PALETTE, 0.45, 34, true);
+  const tex = finalizePixelTexture(canvas, ctx, WOOD_PALETTE, 0.45, 34, true);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
 }

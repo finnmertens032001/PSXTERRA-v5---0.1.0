@@ -904,6 +904,35 @@ export interface PreviewEcologyResult extends MapEcologySnapshot {}
  * - Continuous 6-type forest weights overlapping over ~100-200 m
  * - Signed edge distance + variable 60-180 m edge width -> paired density, height/sapling & shrub factors
  */
+/** Fast separable [1, 2, 1]/4 isotropic smoothing pass for square Float32 grids. */
+function smoothFloatGrid(src: Float32Array, size: number, passes = 2): Float32Array {
+  let cur = new Float32Array(src);
+  const tmp = new Float32Array(src.length);
+  let dst = new Float32Array(src.length);
+  for (let p = 0; p < passes; p++) {
+    for (let z = 0; z < size; z++) {
+      const row = z * size;
+      for (let x = 0; x < size; x++) {
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x + 1 < size ? x + 1 : size - 1;
+        tmp[row + x] = (cur[row + xm] + cur[row + x] * 2 + cur[row + xp]) * 0.25;
+      }
+    }
+    for (let z = 0; z < size; z++) {
+      const zm = (z > 0 ? z - 1 : 0) * size;
+      const z0 = z * size;
+      const zp = (z + 1 < size ? z + 1 : size - 1) * size;
+      for (let x = 0; x < size; x++) {
+        dst[z0 + x] = (tmp[zm + x] + tmp[z0 + x] * 2 + tmp[zp + x]) * 0.25;
+      }
+    }
+    const swap = cur;
+    cur = dst;
+    dst = swap;
+  }
+  return cur;
+}
+
 export function computeMapEcology(opts: {
   heights: Float32Array;
   gridSize: number;
@@ -1081,8 +1110,57 @@ export function computeMapEcology(opts: {
     }
   }
 
-  // 3. Signed distance transform (>0 inside forest, <0 outside in apron/meadow)
-  const signedEdgeDistM = computeSignedForestEdgeDistanceM(isForest, n, cellM);
+  // 3. Smooth forest-vs-open silhouette & round off any 90-degree grid corners in both
+  //    warpedBiomeMask (BIOME_FOREST <-> BIOME_GRASS) and isForest without touching
+  //    water, banks, cliffs, or Sunny Glades.
+  const gladeMask = new Uint8Array(total);
+  if (glades.length > 0) {
+    for (let z = 0; z < n; z++) {
+      const wz = -half + (z / Math.max(1, n - 1)) * sizeM;
+      for (let x = 0; x < n; x++) {
+        const i = z * n + x;
+        if (isWaterArr[i]) continue;
+        const wx = -half + (x / Math.max(1, n - 1)) * sizeM;
+        for (let gi = 0; gi < glades.length; gi++) {
+          const g = glades[gi];
+          const dx = wx - g.cx;
+          const dz = wz - g.cz;
+          const maxR = g.radiusM * Math.max(1, g.aspect) * 1.88;
+          if (dx * dx + dz * dz > maxR * maxR) continue;
+          if (computeIrregularGladeNormDist(wx, wz, g) < 0.90) {
+            gladeMask[i] = 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const forestPresence = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    forestPresence[i] = isForest[i] ? 1.0 : 0.0;
+  }
+  // 3 passes (~sigma ~1.7 cells) aggressively rounds off 1-2 cell stairsteps & L-corners
+  const smoothPresence = smoothFloatGrid(forestPresence, n, 3);
+  for (let i = 0; i < total; i++) {
+    if (isWaterArr[i] || protectedMask[i] || gladeMask[i] || slopeArr[i] >= 32) continue;
+    const b = warpedBiomeMask[i];
+    if (b !== BIOME_FOREST && b !== BIOME_GRASS) continue;
+    const localTlCheck = elevArr[i] < treeLineM * 1.15;
+    if (!localTlCheck) continue;
+    if (isForest[i] === 0 && smoothPresence[i] > 0.56) {
+      isForest[i] = 1;
+      warpedBiomeMask[i] = BIOME_FOREST;
+    } else if (isForest[i] === 1 && smoothPresence[i] < 0.44) {
+      isForest[i] = 0;
+      warpedBiomeMask[i] = BIOME_GRASS;
+    }
+  }
+
+  // Signed distance transform (>0 inside forest, <0 outside in apron/meadow), then isotropic smoothing
+  // to eliminate chamfer octagon/axis bias and turn borders into smooth organic contours.
+  const rawSignedEdgeDistM = computeSignedForestEdgeDistanceM(isForest, n, cellM);
+  const signedEdgeDistM = smoothFloatGrid(rawSignedEdgeDistM, n, 2);
 
   const forestTypes = new Uint8Array(total);
   const edgeFactor = new Uint8Array(total);

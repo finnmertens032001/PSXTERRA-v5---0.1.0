@@ -7,6 +7,7 @@ import * as THREE from 'three';
 import { hash2D, tileableNoise2D } from '../core/noise';
 import { ditherBufferToPalette } from '../style/dither';
 import type { RGB } from '../style/palettes';
+import { generateAlphaPreservingMipChain, type AlphaMipOptions } from './mipmaps';
 
 export function makeCanvas(w: number, h: number): {
   canvas: HTMLCanvasElement;
@@ -34,6 +35,46 @@ export function makeNearestTexture(
   tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.needsUpdate = true;
   return tex;
+}
+
+/**
+ * Builds a WebGL2 DataTexture carrying custom alpha-coverage-preserving, bleed-free mipmaps.
+ * Keeps crisp NearestFilter up close and smooth NearestMipmapLinearFilter when minified.
+ * Vertically flips rows in JS so flipY=false matches CanvasTexture UV conventions identically.
+ */
+export function makeMipmappedTextureFromRgba(
+  rgba: Uint8Array | Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: AlphaMipOptions & { repeat?: boolean; isColor?: boolean } = {},
+): THREE.DataTexture {
+  const chain = generateAlphaPreservingMipChain(rgba, width, height, {
+    flipY: true,
+    ...options,
+  });
+  const base = chain[0];
+  const tex = new THREE.DataTexture(base.data, base.width, base.height, THREE.RGBAFormat);
+  tex.mipmaps = chain.map((lvl) => ({ data: lvl.data, width: lvl.width, height: lvl.height }));
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestMipmapLinearFilter;
+  tex.generateMipmaps = false;
+  tex.flipY = false;
+  tex.unpackAlignment = 1;
+  const repeat = options.repeat ?? false;
+  tex.wrapS = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.wrapT = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.colorSpace = (options.isColor ?? true) ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export function makeMipmappedTextureFromCanvas(
+  canvas: HTMLCanvasElement,
+  options: AlphaMipOptions & { repeat?: boolean; isColor?: boolean } = {},
+): THREE.DataTexture {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return makeMipmappedTextureFromRgba(img.data, canvas.width, canvas.height, options);
 }
 
 /** Stamps baked-looking grime speckles, soot drips, and faint streaks across an RGBA buffer. */

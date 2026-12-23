@@ -9,7 +9,7 @@
 import * as THREE from 'three';
 import './index.css';
 import { AmbienceAudio, type FootstepSurface } from './audio/ambience';
-import { CONFIG, type ShadowMode } from './config';
+import { CONFIG } from './config';
 import { createWorldOrigin } from './core/geo';
 import { clamp, lerp } from './core/math';
 import { PostProcessPass } from './style/postProcess';
@@ -37,6 +37,7 @@ import {
   type GameOptions,
 } from './storage/optionsStore';
 import { LightPool } from './world/lightPool';
+import { buildCanopyHeightGrid } from './world/farShadowMask';
 import { computeLocalTreeLineM } from './world/alpineZones';
 import { computeBiomeSeed, estimateTreeLineM, FOREST_TYPE_NONE, type ForestTypeCode } from './world/biomeEcology';
 import { evaluateSnowAt, resolveMapSnowConfig } from './world/snowZones';
@@ -55,6 +56,7 @@ import { WorldBorder } from './world/worldBorder';
 import { WorldManager } from './world/worldManager';
 import { PlayerControls } from './player/controls';
 import { stepPlayer, type ForestCollisionEnv, type PlayerState } from './player/collision';
+import { CLOUD_CAMERA_FAR_M, resolveCloudCameraNearFar } from './world/sky/cloudSystem';
 import { BiomeTeleportPanel } from './ui/biomeTeleportPanel';
 import { MainMenu } from './ui/mainMenu';
 import { OptionsPanel, type OptionsChangeMeta } from './ui/optionsPanel';
@@ -105,8 +107,9 @@ const fog = new THREE.Fog(CONFIG.FOG_COLOR, CONFIG.FOG_START_M, CONFIG.FOG_END_M
 scene.background = new THREE.Color(CONFIG.FOG_COLOR);
 scene.fog = fog;
 
-const camera = new THREE.PerspectiveCamera(68, CONFIG.INTERNAL_W / CONFIG.INTERNAL_H, 0.55, 26000);
+const camera = new THREE.PerspectiveCamera(68, CONFIG.INTERNAL_W / CONFIG.INTERNAL_H, 0.55, CLOUD_CAMERA_FAR_M);
 camera.rotation.order = 'YXZ';
+let lastCamNear = camera.near;
 
 const hemi = new THREE.HemisphereLight(0x9ab8e0, 0x6a6a4a, 0.84);
 const sun = new THREE.DirectionalLight(0xffe2b0, 1.62);
@@ -149,8 +152,10 @@ sharedUniforms.uTreeLineM.value = estimateTreeLineM(CONFIG.DEFAULT_LAT);
 sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
 world.sky.setCloudDetailLevel(CONFIG.CLOUD_DETAIL_LEVEL);
 
-const lightPool = new LightPool(renderer, sun);
-lightPool.configureShadows(CONFIG, isSoftwareGl);
+const lightPool = new LightPool(renderer, sun, sharedUniforms);
+lightPool.configureShadowQuality('medium', isSoftwareGl);
+const _moonLightColor = new THREE.Color(0x9cb8ff);
+const _activeShadowDir = new THREE.Vector3(0.4, 0.7, 0.3);
 const underwaterFx = new UnderwaterFx(scene);
 
 const audio = new AmbienceAudio(CONFIG.ENABLE_AUDIO, CONFIG.AUDIO_VOLUME);
@@ -530,13 +535,8 @@ function applyOptions(opts: GameOptions, meta?: OptionsChangeMeta): void {
   // Graphics
   CONFIG.FOG_END_M = userOptions.graphics.viewDistanceM;
   CONFIG.FOG_START_M = Math.round(userOptions.graphics.viewDistanceM * FOG_START_RATIO);
-  const shadowMap: Record<GameOptions['graphics']['shadows'], ShadowMode> = {
-    off: 'OFF',
-    blob: 'BLOB',
-    real: 'REAL',
-  };
-  CONFIG.SHADOW_MODE = shadowMap[userOptions.graphics.shadows];
-  lightPool.configureShadows(CONFIG, isSoftwareGl);
+  CONFIG.SHADOW_MODE = userOptions.graphics.shadows === 'off' ? 'OFF' : 'REAL';
+  lightPool.configureShadowQuality(userOptions.graphics.shadows, isSoftwareGl);
 
   const resSize = resolveResolutionSize(
     userOptions.graphics.resolution,
@@ -691,6 +691,7 @@ function unloadActiveWorld(): void {
   resetPlayerWaterState();
   resetUnderwaterVisuals();
   world.setBakedMap(null);
+  lightPool.setFarShadowSource(null);
   world.bakedTrees.setSnowConfig(false, 1800, 0);
   world.vegetation.setSnowConfig(false, 1800);
   sharedUniforms.uSnowEnabled.value = 0;
@@ -885,6 +886,22 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
     userOptions.forest.farForestDistM,
   );
   world.vegetation.setUndergrowthDensityScale(userOptions.forest.undergrowthDensity);
+  const farCanopySize = 256;
+  const canopyGrid = buildCanopyHeightGrid(
+    data.sizeM,
+    data.halfM,
+    farCanopySize,
+    data.bakedTrees,
+    forestField,
+  );
+  lightPool.setFarShadowSource({
+    sizeM: data.sizeM,
+    halfM: data.halfM,
+    gridSize: data.gridSize,
+    heights: data.heights,
+    canopyGrid,
+    canopyGridSize: farCanopySize,
+  });
 
   // Restore saved player state when present, otherwise use safe spawn
   resetPlayerWaterState();
@@ -1022,13 +1039,24 @@ function renderWorldFrame(dtSim: number): void {
     camWaterSurfaceY = camWater.surfaceY;
   }
 
+  const baseElevM = heightfieldWorld.loadedMap?.minElev ?? 0;
+  const groundAtPlayer = sampler.heightAt(player.x, player.z);
+  const altAboveGround = Math.max(0, _playerVec.y - (groundAtPlayer ?? baseElevM));
+  const nearFar = resolveCloudCameraNearFar(altAboveGround);
+  if (Math.abs(nearFar.near - lastCamNear) > 0.05) {
+    camera.near = nearFar.near;
+    camera.far = nearFar.far;
+    camera.updateProjectionMatrix();
+    lastCamNear = nearFar.near;
+  }
+
   sharedUniforms.uCameraPos.value.copy(_playerVec);
   const activeLat = heightfieldWorld.loadedMap?.params.lat ?? origin.lat;
   sharedUniforms.uTreeLineM.value = estimateTreeLineM(activeLat);
-  sharedUniforms.uBaseElevation.value = heightfieldWorld.loadedMap?.minElev ?? 0;
+  sharedUniforms.uBaseElevation.value = baseElevM;
   sharedUniforms.uForestMidRadiusM.value = userOptions.forest.billboardDistM;
 
-  const wf = world.updateFrame(dtSim, elapsed, camera, _playerVec, origin, true);
+  const wf = world.updateFrame(dtSim, elapsed, camera, _playerVec, origin, true, baseElevM);
   const pal = wf.palette;
   heightfieldWorld.setWaterLighting(pal.horizon, wf.celestial.nightFactor);
   const fogScale = Math.max(0.25, CONFIG.FOG_DENSITY);
@@ -1037,7 +1065,6 @@ function renderWorldFrame(dtSim: number): void {
   lastActiveGladeId = wf.activeGladeId;
   sharedUniforms.uGladeGolden.value = wf.goldenHourFactor;
 
-  const groundAtPlayer = sampler.heightAt(player.x, player.z);
   const canopyHeightFade =
     groundAtPlayer !== null ? clamp(1 - (player.y - groundAtPlayer - 10) / 22, 0, 1) : 0;
   const canopyDim = CONFIG.ENABLE_DENSE_FOREST
@@ -1120,15 +1147,40 @@ function renderWorldFrame(dtSim: number): void {
   sharedUniforms.uFogColor.value.copy(fog.color);
   sharedUniforms.uFogStart.value = fog.near;
   sharedUniforms.uFogEnd.value = fog.far;
-  outerLandscape.setLightingState(world.sky.getSunDirection(), wf.celestial.nightFactor);
+  const hiddenDuringMidPass = [
+    ...world.getHiddenDuringMidShadowPass(),
+    heightfieldWorld.getWaterGroup(),
+    outerLandscape.getRootObject(),
+  ];
+  const activeShadow = lightPool.update(
+    camera,
+    _playerVec,
+    groundAtPlayer ?? 0,
+    wf.celestial,
+    wf.weather.cloudCoverage,
+    userOptions.picture.sun,
+    dtSim,
+    { scene, hiddenDuringMidPass },
+  );
+  if (activeShadow.source === 'moon') {
+    const cloudScale = Math.max(0.2, 1 - wf.weather.cloudCoverage * 0.65);
+    const moonPower = clamp(activeShadow.moonIllum * cloudScale, 0, 1);
+    sun.color.lerp(_moonLightColor, 0.85);
+    sun.intensity = Math.max(sun.intensity, (0.28 + moonPower * 0.34) * userOptions.picture.sun);
+  }
+  if (activeShadow.source !== 'none') {
+    _activeShadowDir.set(activeShadow.dirX, activeShadow.dirY, activeShadow.dirZ).normalize();
+    world.bakedTrees.setLightingState(_activeShadowDir, wf.celestial.nightFactor);
+    outerLandscape.setLightingState(_activeShadowDir, wf.celestial.nightFactor);
+  } else {
+    outerLandscape.setLightingState(world.sky.getSunDirection(), wf.celestial.nightFactor);
+  }
   outerLandscape.update(dtSim, camera, _playerVec);
   worldBorder.update(_playerVec, elapsed);
 
   sharedUniforms.uCloudShadowOffset.value.copy(world.sky.getCloudShadowOffset());
   sharedUniforms.uCloudCoverage.value = wf.weather.cloudCoverage;
   sharedUniforms.uCloudShadowsOn.value = CONFIG.ENABLE_CLOUDS && CONFIG.ENABLE_CLOUD_SHADOWS ? 1.0 : 0.0;
-
-  lightPool.update(_playerVec, world.sky.getSunDirection(), wf.celestial.nightFactor, CONFIG);
 
   if (dtSim > 0) {
     audio.update(dtSim, wf.weather.windSpeed, wf.celestial.nightFactor, wf.waterDistM, wf.gladeAura);

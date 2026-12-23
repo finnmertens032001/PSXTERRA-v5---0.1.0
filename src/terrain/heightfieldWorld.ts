@@ -16,6 +16,7 @@ import { fbm2D, hash2D } from '../core/noise';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import type { FoliageTextureSet } from '../textures/foliage';
 import type { GroundTextureSet } from '../textures/ground';
+import { makeMipmappedTextureFromRgba } from '../textures/texUtils';
 import type { WaterTextureSet } from '../textures/water';
 import {
   estimateTreeLineM,
@@ -26,11 +27,16 @@ import {
   sampleForestFieldUV,
   type ForestField,
 } from '../world/forestField';
+import {
+  SHADOW_RECEIVER_HELPERS_GLSL,
+  SHADOW_RECEIVER_UNIFORMS_GLSL,
+} from '../world/shadowShaders';
 import { buildForestFieldFromBiomeMaskPure } from './bakedForestBuilder';
 import { createBiomeTerrainMaterial } from './biomeTerrainShader';
 import { buildAdaptiveChunkGeometry } from './chunkLodBuilder';
 import { sampleHeightfieldWorld, transformElevWithSliders } from './heightfield';
 import { buildTreeLitterMap } from './litterMap';
+import { buildTerrainCurvNormalMap } from './terrainCurvature';
 import type { HeightSampler } from './heightSampler';
 import { buildLakesGeometry } from './lakeGeometry';
 import { buildWaterMeshFromSdf } from './waterMeshBuilder';
@@ -104,10 +110,12 @@ export class HeightfieldWorld {
   private map: GeneratedMapData | null = null;
   private forestField: ForestField | null = null;
   private biomeBankTex: THREE.DataTexture | null = null;
-  private extraGroundAtlas: THREE.CanvasTexture | null = null;
+  private mainGroundAtlas: THREE.Texture | null = null;
+  private extraGroundAtlas: THREE.Texture | null = null;
   private tintTex: THREE.DataTexture | null = null;
   private ecoTex: THREE.DataTexture | null = null;
   private litterTex: THREE.DataTexture | null = null;
+  private curvTex: THREE.DataTexture | null = null;
   private terrainMat: THREE.MeshLambertMaterial | null = null;
   private waterMat: THREE.MeshLambertMaterial | null = null;
   private readonly waterSkyColor = { value: new THREE.Color(0x94b2ca) };
@@ -162,6 +170,10 @@ export class HeightfieldWorld {
     this.group.visible = v;
   }
 
+  getWaterGroup(): THREE.Object3D {
+    return this.waterGroup;
+  }
+
   loadMap(data: GeneratedMapData, _cfg: AppConfig): ForestField {
     this.clear();
     this.map = data;
@@ -178,21 +190,41 @@ export class HeightfieldWorld {
     const texSize = Math.min(512, data.gridSize);
     const biomeBankBuf = new Uint8Array(texSize * texSize * 4);
     const ecoSrc = data.ecology;
+    const ecoSize = ecoSrc ? ecoSrc.size : texSize;
+    const ecoCellM = data.sizeM / Math.max(1, ecoSize - 1);
+    // When upsampling a coarser ecology mask (e.g. 128 or 256 -> 512), warp land biome UVs
+    // by ~1.1x cellM so zero square texel blocks survive (water & banks stay strictly unwarped).
+    const upsampleWarpM = ecoSrc && ecoSize < texSize ? Math.min(68, ecoCellM * 1.15) : 0;
+    const warpFreq = 0.0095 * (55 / Math.max(16, ecoCellM));
+    const warpSeed = ((Math.round(data.params.lat * 1000) * 73856093) ^ (Math.round(data.params.lon * 1000) * 19349663)) >>> 0;
     for (let z = 0; z < texSize; z++) {
-      const sz = Math.min(data.gridSize - 1, Math.round((z / (texSize - 1)) * (data.gridSize - 1)));
-      const ez = ecoSrc ? Math.min(ecoSrc.size - 1, Math.round((z / (texSize - 1)) * (ecoSrc.size - 1))) : 0;
+      const vz = z / (texSize - 1);
+      const wz = -data.halfM + vz * data.sizeM;
+      const sz = Math.min(data.gridSize - 1, Math.round(vz * (data.gridSize - 1)));
       for (let x = 0; x < texSize; x++) {
-        const sx = Math.min(data.gridSize - 1, Math.round((x / (texSize - 1)) * (data.gridSize - 1)));
+        const ux = x / (texSize - 1);
+        const wx = -data.halfM + ux * data.sizeM;
+        const sx = Math.min(data.gridSize - 1, Math.round(ux * (data.gridSize - 1)));
         const srcIdx = sz * data.gridSize + sx;
         const dstO = (z * texSize + x) * 4;
+        const bw = data.bankWeight[srcIdx];
         if (ecoSrc) {
-          const ex = Math.min(ecoSrc.size - 1, Math.round((x / (texSize - 1)) * (ecoSrc.size - 1)));
-          biomeBankBuf[dstO] = ecoSrc.warpedBiomeMask[ez * ecoSrc.size + ex];
+          let uBiome = ux;
+          let vBiome = vz;
+          if (upsampleWarpM > 0 && bw <= 60 && Number.isNaN(data.activeWaterSurface[srcIdx])) {
+            const dxM = (fbm2D(wx * warpFreq, wz * warpFreq, 2, warpSeed + 131) - 0.5) * 2.0 * upsampleWarpM;
+            const dzM = (fbm2D(wx * warpFreq + 17.3, wz * warpFreq - 11.7, 2, warpSeed + 277) - 0.5) * 2.0 * upsampleWarpM;
+            uBiome = clamp(ux + dxM / data.sizeM, 0, 1);
+            vBiome = clamp(vz + dzM / data.sizeM, 0, 1);
+          }
+          const ex = Math.min(ecoSize - 1, Math.round(uBiome * (ecoSize - 1)));
+          const ez = Math.min(ecoSize - 1, Math.round(vBiome * (ecoSize - 1)));
+          biomeBankBuf[dstO] = ecoSrc.warpedBiomeMask[ez * ecoSize + ex];
         } else {
           biomeBankBuf[dstO] = data.biomeMask[srcIdx];
         }
         biomeBankBuf[dstO + 1] = data.bankMask[srcIdx];
-        biomeBankBuf[dstO + 2] = data.bankWeight[srcIdx];
+        biomeBankBuf[dstO + 2] = bw;
         biomeBankBuf[dstO + 3] = 255;
       }
     }
@@ -207,6 +239,31 @@ export class HeightfieldWorld {
     this.biomeBankTex.wrapT = THREE.ClampToEdgeWrapping;
     this.biomeBankTex.needsUpdate = true;
 
+    if (!this.mainGroundAtlas) {
+      const tilePx = 128;
+      const atlasCanvas = document.createElement('canvas');
+      atlasCanvas.width = tilePx * 2;
+      atlasCanvas.height = tilePx * 2;
+      const ctx = atlasCanvas.getContext('2d')!;
+      ctx.imageSmoothingEnabled = false;
+      // Top row (flipY=true => v in [0.5, 1.0]): forestFloor=(0,0), grass=(1,0)
+      // Bottom row (flipY=true => v in [0.0, 0.5]): rock=(0,1), dirt=(1,1)
+      ctx.drawImage(this.groundTex.forestFloor.image as CanvasImageSource, 0, 0, tilePx, tilePx);
+      ctx.drawImage(this.groundTex.grass.image as CanvasImageSource, tilePx, 0, tilePx, tilePx);
+      ctx.drawImage(this.groundTex.rock.image as CanvasImageSource, 0, tilePx, tilePx, tilePx);
+      ctx.drawImage(this.groundTex.dirt.image as CanvasImageSource, tilePx, tilePx, tilePx, tilePx);
+      const atlasImg = ctx.getImageData(0, 0, tilePx * 2, tilePx * 2);
+      this.mainGroundAtlas = makeMipmappedTextureFromRgba(atlasImg.data, tilePx * 2, tilePx * 2, {
+        opaque: true,
+        cellWidth: tilePx,
+        cellHeight: tilePx,
+        maxLevels: 5,
+        mipContrastSoften: 0.14,
+        repeat: false,
+        isColor: true,
+      });
+    }
+
     if (!this.extraGroundAtlas) {
       const tilePx = 128;
       const atlasCanvas = document.createElement('canvas');
@@ -220,15 +277,16 @@ export class HeightfieldWorld {
       ctx.drawImage(this.groundTex.gravel.image as CanvasImageSource, tilePx, 0, tilePx, tilePx);
       ctx.drawImage(this.groundTex.mud.image as CanvasImageSource, 0, tilePx, tilePx, tilePx);
       ctx.drawImage(this.groundTex.snow.image as CanvasImageSource, tilePx, tilePx, tilePx, tilePx);
-      const atlas = new THREE.CanvasTexture(atlasCanvas);
-      atlas.magFilter = THREE.NearestFilter;
-      atlas.minFilter = THREE.NearestFilter;
-      atlas.generateMipmaps = false;
-      atlas.wrapS = THREE.ClampToEdgeWrapping;
-      atlas.wrapT = THREE.ClampToEdgeWrapping;
-      atlas.colorSpace = THREE.SRGBColorSpace;
-      atlas.needsUpdate = true;
-      this.extraGroundAtlas = atlas;
+      const atlasImg = ctx.getImageData(0, 0, tilePx * 2, tilePx * 2);
+      this.extraGroundAtlas = makeMipmappedTextureFromRgba(atlasImg.data, tilePx * 2, tilePx * 2, {
+        opaque: true,
+        cellWidth: tilePx,
+        cellHeight: tilePx,
+        maxLevels: 5,
+        mipContrastSoften: 0.14,
+        repeat: false,
+        isColor: true,
+      });
     }
 
     // 2. Blurred natural RGB colour template texture (padded RGBA for universal WebGL2 compatibility)
@@ -289,12 +347,29 @@ export class HeightfieldWorld {
       this.litterTex = null;
     }
 
+    const curvNormal = buildTerrainCurvNormalMap(data.heights, data.gridSize, data.sizeM, 512);
+    this.curvTex = new THREE.DataTexture(
+      new Uint8Array(curvNormal.rgba),
+      curvNormal.size,
+      curvNormal.size,
+      THREE.RGBAFormat,
+    );
+    this.curvTex.magFilter = THREE.LinearFilter;
+    this.curvTex.minFilter = THREE.LinearFilter;
+    this.curvTex.generateMipmaps = false;
+    this.curvTex.unpackAlignment = 1;
+    this.curvTex.flipY = false;
+    this.curvTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.curvTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.curvTex.needsUpdate = true;
+
     const scaledMaxElev = transformElevWithSliders(data.maxElev, data.minElev, data.maxElev, data.params);
     this.terrainMat = createBiomeTerrainMaterial(
       this.biomeBankTex,
       texSize,
       this.tintTex,
       this.groundTex,
+      this.mainGroundAtlas,
       this.extraGroundAtlas,
       this.cliffTex,
       this.shared,
@@ -303,6 +378,9 @@ export class HeightfieldWorld {
       Math.max(data.minElev + 1, scaledMaxElev),
       this.ecoTex ?? undefined,
       this.litterTex ?? undefined,
+      this.curvTex,
+      curvNormal.size,
+      ecoSize,
     );
 
     // 3. Register exact final 4 m heightfield as single source of truth for player/world collision
@@ -328,6 +406,7 @@ export class HeightfieldWorld {
         const built = this.buildChunkMesh(data, minX, minZ, chunkSizeM, LOD_SEGS[initLod]);
         const mesh = new THREE.Mesh(built.geo, this.terrainMat);
         mesh.name = key;
+        mesh.castShadow = true;
         mesh.receiveShadow = true;
         this.group.add(mesh);
         this.chunks.push({
@@ -429,13 +508,27 @@ export class HeightfieldWorld {
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -2,
     });
-    this.waterMat.customProgramCacheKey = () => 'psx-hf-water-fresnel-v3';
+    this.waterMat.customProgramCacheKey = () => 'psx-hf-water-fresnel-v4';
     this.waterMat.onBeforeCompile = (shader) => {
       shader.uniforms.uUnderwater = this.shared.uUnderwater;
       shader.uniforms.uUnderwaterTime = this.shared.uUnderwaterTime;
       shader.uniforms.uUnderwaterNight = this.shared.uUnderwaterNight;
       shader.uniforms.uWaterSkyColor = this.waterSkyColor;
       shader.uniforms.uWaterNightFactor = this.waterNightFactor;
+      shader.uniforms.uShadowEnabled = this.shared.uShadowEnabled;
+      shader.uniforms.uShadowStrength = this.shared.uShadowStrength;
+      shader.uniforms.uShadowMaxRadius = this.shared.uShadowMaxRadius;
+      shader.uniforms.uShadowTint = this.shared.uShadowTint;
+      shader.uniforms.uShadowLightDir = this.shared.uShadowLightDir;
+      shader.uniforms.uShadowCamPos = this.shared.uShadowCamPos;
+      shader.uniforms.uMidShadowMap = this.shared.uMidShadowMap;
+      shader.uniforms.uMidShadowMatrix = this.shared.uMidShadowMatrix;
+      shader.uniforms.uHasMidShadow = this.shared.uHasMidShadow;
+      shader.uniforms.uMidShadowTexel = this.shared.uMidShadowTexel;
+      shader.uniforms.uFarShadowMap = this.shared.uFarShadowMap;
+      shader.uniforms.uHasFarShadow = this.shared.uHasFarShadow;
+      shader.uniforms.uFarShadowWorldSize = this.shared.uFarShadowWorldSize;
+      shader.uniforms.uFarShadowHalfSize = this.shared.uFarShadowHalfSize;
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
@@ -456,7 +549,9 @@ export class HeightfieldWorld {
           uniform float uUnderwaterNight;
           uniform vec3 uWaterSkyColor;
           uniform float uWaterNightFactor;
-          varying vec3 vHfWaterWorldPos;`,
+          varying vec3 vHfWaterWorldPos;
+          ${SHADOW_RECEIVER_UNIFORMS_GLSL}
+          ${SHADOW_RECEIVER_HELPERS_GLSL}`,
         )
         .replace(
           '#include <map_fragment>',
@@ -490,6 +585,17 @@ export class HeightfieldWorld {
             float rippleSheen = 0.5 + 0.5 * sin(vHfWaterWorldPos.x * 0.22 + vHfWaterWorldPos.z * 0.19 + uUnderwaterTime * 1.1);
             diffuseColor.rgb += mix(vec3(0.0), vec3(0.05, 0.09, 0.14) * (0.35 + wFresnel * 0.65) * (0.65 + rippleSheen * 0.35), clamp(uWaterNightFactor, 0.0, 1.0));
           }`,
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `if (gl_FrontFacing) {
+            float _wLit = evalDistantShadowLit(vHfWaterWorldPos, vec3(0.0, 1.0, 0.0), 1.0);
+            if (_wLit < 0.999) {
+              float _ws = clamp(uShadowStrength, 0.0, 0.58);
+              outgoingLight = mix(outgoingLight * mix(vec3(1.0), uShadowTint, _ws), outgoingLight, _wLit);
+            }
+          }
+          #include <opaque_fragment>`,
         );
     };
 
@@ -510,6 +616,7 @@ export class HeightfieldWorld {
         if (!built) continue;
         const mesh = new THREE.Mesh(built.geometry, this.waterMat);
         mesh.name = `water-tile:${tile.tx},${tile.tz}`;
+        mesh.receiveShadow = true;
         this.waterGroup.add(mesh);
         for (const s of built.samples) {
           if (this.waterSamples.length < 96) this.waterSamples.push(s);
@@ -530,7 +637,9 @@ export class HeightfieldWorld {
         Math.max(0.8, (data.sizeM / data.waterSdfSize) * 0.2),
       );
       if (built) {
-        this.waterGroup.add(new THREE.Mesh(built.geometry, this.waterMat));
+        const mesh = new THREE.Mesh(built.geometry, this.waterMat);
+        mesh.receiveShadow = true;
+        this.waterGroup.add(mesh);
         for (const s of built.samples) {
           if (this.waterSamples.length < 96) this.waterSamples.push(s);
         }
@@ -541,7 +650,9 @@ export class HeightfieldWorld {
     // Legacy fallback for older v2/v3 saved maps lacking stored SDF arrays
     const builtLakes = buildLakesGeometry(data.lakes ?? [], data.sizeM, 0);
     if (builtLakes) {
-      this.waterGroup.add(new THREE.Mesh(builtLakes.geometry, this.waterMat));
+      const mesh = new THREE.Mesh(builtLakes.geometry, this.waterMat);
+      mesh.receiveShadow = true;
+      this.waterGroup.add(mesh);
       for (const s of builtLakes.samples) {
         if (this.waterSamples.length < 96) this.waterSamples.push(s);
       }
@@ -552,6 +663,7 @@ export class HeightfieldWorld {
       seaGeo.rotateX(-Math.PI / 2);
       this.seaMesh = new THREE.Mesh(seaGeo, this.waterMat);
       this.seaMesh.position.y = seaY;
+      this.seaMesh.receiveShadow = true;
       this.waterGroup.add(this.seaMesh);
     }
   }
@@ -1175,6 +1287,8 @@ export class HeightfieldWorld {
     this.ecoTex = null;
     this.litterTex?.dispose();
     this.litterTex = null;
+    this.curvTex?.dispose();
+    this.curvTex = null;
     this.map = null;
     this.forestField = null;
     this.totalTris = 0;
@@ -1182,6 +1296,8 @@ export class HeightfieldWorld {
 
   dispose(): void {
     this.clear();
+    this.mainGroundAtlas?.dispose();
+    this.mainGroundAtlas = null;
     this.extraGroundAtlas?.dispose();
     this.extraGroundAtlas = null;
     this.group.parent?.remove(this.group);

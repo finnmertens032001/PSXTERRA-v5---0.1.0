@@ -27,7 +27,7 @@ export function createTerrainMaterial(
 
   const hasForest = Boolean(forestDensityMap && forestCanopyMap && forestFloorMap);
   mat.customProgramCacheKey = () =>
-    hasForest ? 'psx-terrain-v7-forest' : 'psx-terrain-v6';
+    hasForest ? 'psx-terrain-v8-forest' : 'psx-terrain-v7';
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGrimeMap = { value: grimeMap };
@@ -160,10 +160,21 @@ export function createTerrainMaterial(
           float cliffMask = smoothstep(0.16, 0.36, slope);
           if (cliffMask > 0.01) {
             vec3 nAbs = abs(vTerrainWorldNormal);
-            vec2 cliffUv = (nAbs.x > nAbs.z)
-              ? vTerrainWorldPos.zy * 0.032
-              : vTerrainWorldPos.xy * 0.032;
-            vec3 cliffCol = texture2D(uCliffMap, cliffUv).rgb;
+            float wx = nAbs.x * nAbs.x;
+            float wz = nAbs.z * nAbs.z;
+            wx *= wx;
+            wz *= wz;
+            float blendX = wx / max(1e-6, wx + wz);
+            vec3 cliffCol;
+            if (blendX > 0.98) {
+              cliffCol = texture2D(uCliffMap, vTerrainWorldPos.zy * 0.032).rgb;
+            } else if (blendX < 0.02) {
+              cliffCol = texture2D(uCliffMap, vTerrainWorldPos.xy * 0.032).rgb;
+            } else {
+              vec3 cX = texture2D(uCliffMap, vTerrainWorldPos.zy * 0.032).rgb;
+              vec3 cZ = texture2D(uCliffMap, vTerrainWorldPos.xy * 0.032).rgb;
+              cliffCol = mix(cZ, cX, blendX);
+            }
             cliffCol *= mix(vec3(1.0), sampledDiffuseColor.rgb * 1.55 + vec3(0.18), 0.25);
             sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, cliffCol, cliffMask);
           }

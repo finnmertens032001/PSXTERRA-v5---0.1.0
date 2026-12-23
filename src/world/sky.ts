@@ -25,8 +25,9 @@ export class SkySystem {
     this.dome = new SkyDome();
     this.clouds = new CloudLayers();
     this.stars = new StarField();
-    this.group.add(this.dome.mesh, this.stars.group, this.clouds.group);
+    this.group.add(this.dome.mesh, this.stars.group);
     scene.add(this.group);
+    scene.add(this.clouds.worldGroup);
   }
 
   getSunDirection(): THREE.Vector3 {
@@ -45,6 +46,10 @@ export class SkySystem {
     return CLOUD_SHADOW_WORLD_SCALE;
   }
 
+  getCloudWorldGroup(): THREE.Object3D {
+    return this.clouds.worldGroup;
+  }
+
   setCloudDetailLevel(level: 0 | 1 | 2): void {
     this.clouds.setDetailLevel(level);
   }
@@ -57,12 +62,17 @@ export class SkySystem {
     cel: CelestialState,
     weather: WeatherState,
     cfg: AppConfig,
+    baseElevM = 0,
   ): void {
     this.group.position.copy(cameraPos);
     this.sunDir.set(cel.sunDir.x, cel.sunDir.y, cel.sunDir.z);
     this.dome.update(pal, cel);
     this.stars.update(elapsed, cel.nightFactor, cfg.ENABLE_STARS, cfg.ENABLE_MILKY_WAY);
-    this.clouds.update(dt, cfg.ENABLE_CLOUDS, pal, cel, weather);
+    this.clouds.update(dt, cfg.ENABLE_CLOUDS, pal, cel, weather, cameraPos, baseElevM);
+  }
+
+  getRootObject(): THREE.Object3D {
+    return this.group;
   }
 
   dispose(): void {

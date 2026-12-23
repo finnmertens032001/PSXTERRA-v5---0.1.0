@@ -115,6 +115,30 @@ export function buildTreeLitterMap(
     return { size: texSize, rgba, hasAny: false };
   }
 
+  // Soft 1-pass isotropic [1,2,1]/4 blur prevents boxy stamps under sparse lone trees
+  const blurChannel = (arr: Float32Array): void => {
+    const tmp = new Float32Array(total);
+    for (let z = 0; z < texSize; z++) {
+      const row = z * texSize;
+      for (let x = 0; x < texSize; x++) {
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x + 1 < texSize ? x + 1 : texSize - 1;
+        tmp[row + x] = (arr[row + xm] + arr[row + x] * 2 + arr[row + xp]) * 0.25;
+      }
+    }
+    for (let z = 0; z < texSize; z++) {
+      const zm = (z > 0 ? z - 1 : 0) * texSize;
+      const z0 = z * texSize;
+      const zp = (z + 1 < texSize ? z + 1 : texSize - 1) * texSize;
+      for (let x = 0; x < texSize; x++) {
+        arr[z0 + x] = (tmp[zm + x] + tmp[z0 + x] * 2 + tmp[zp + x]) * 0.25;
+      }
+    }
+  };
+  blurChannel(leaf);
+  blurChannel(needle);
+  blurChannel(moss);
+
   for (let i = 0; i < total; i++) {
     // Soft saturating curve prevents harsh clipping under dense groves while showing litter under lone trees
     const l = 1.0 - Math.exp(-leaf[i] * 1.45);

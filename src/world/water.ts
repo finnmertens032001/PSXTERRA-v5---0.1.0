@@ -10,7 +10,12 @@ import { latLonToWorld, type WorldOrigin } from '../core/geo';
 import type { OsmChunkData } from '../data/types';
 import type { HeightSampler } from '../terrain/heightSampler';
 import type { WaterTextureSet } from '../textures/water';
+import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import type { CelestialState } from './celestial';
+import {
+  SHADOW_RECEIVER_HELPERS_GLSL,
+  SHADOW_RECEIVER_UNIFORMS_GLSL,
+} from './shadowShaders';
 import type { WeatherState } from './weather';
 
 interface WaterSamplePoint {
@@ -32,7 +37,12 @@ export class WaterSystem {
   private readonly uTime = { value: 0 };
   private readonly uGlintStrength = { value: 1.0 };
 
-  constructor(scene: THREE.Scene, tex: WaterTextureSet, sampler: HeightSampler) {
+  constructor(
+    scene: THREE.Scene,
+    tex: WaterTextureSet,
+    sampler: HeightSampler,
+    shared?: PsxSharedUniforms,
+  ) {
     this.sampler = sampler;
     this.surfaceMat = new THREE.MeshLambertMaterial({
       map: tex.surface,
@@ -44,13 +54,29 @@ export class WaterSystem {
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -2,
     });
-    this.surfaceMat.customProgramCacheKey = () => 'psx-water-glints-v1';
+    this.surfaceMat.customProgramCacheKey = () => `psx-water-glints-v2-${shared ? 'sh' : 'ns'}`;
     this.surfaceMat.onBeforeCompile = (shader) => {
       shader.uniforms.uSkyReflect = this.uSkyReflect;
       shader.uniforms.uSunDir = this.uSunDir;
       shader.uniforms.uSunColor = this.uSunColor;
       shader.uniforms.uWaterTime = this.uTime;
       shader.uniforms.uGlintStrength = this.uGlintStrength;
+      if (shared) {
+        shader.uniforms.uShadowEnabled = shared.uShadowEnabled;
+        shader.uniforms.uShadowStrength = shared.uShadowStrength;
+        shader.uniforms.uShadowMaxRadius = shared.uShadowMaxRadius;
+        shader.uniforms.uShadowTint = shared.uShadowTint;
+        shader.uniforms.uShadowLightDir = shared.uShadowLightDir;
+        shader.uniforms.uShadowCamPos = shared.uShadowCamPos;
+        shader.uniforms.uMidShadowMap = shared.uMidShadowMap;
+        shader.uniforms.uMidShadowMatrix = shared.uMidShadowMatrix;
+        shader.uniforms.uHasMidShadow = shared.uHasMidShadow;
+        shader.uniforms.uMidShadowTexel = shared.uMidShadowTexel;
+        shader.uniforms.uFarShadowMap = shared.uFarShadowMap;
+        shader.uniforms.uHasFarShadow = shared.uHasFarShadow;
+        shader.uniforms.uFarShadowWorldSize = shared.uFarShadowWorldSize;
+        shader.uniforms.uFarShadowHalfSize = shared.uFarShadowHalfSize;
+      }
 
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -73,7 +99,8 @@ export class WaterSystem {
           uniform vec3 uSunColor;
           uniform float uWaterTime;
           uniform float uGlintStrength;
-          varying vec3 vWaterWorldPos;`,
+          varying vec3 vWaterWorldPos;
+          ${shared ? `${SHADOW_RECEIVER_UNIFORMS_GLSL}\n${SHADOW_RECEIVER_HELPERS_GLSL}` : ''}`,
         )
         .replace(
           '#include <map_fragment>',
@@ -91,6 +118,15 @@ export class WaterSystem {
           float sparkle = fract(sin(dot(cell + floor(uWaterTime * 6.0) * 0.37, vec2(12.9898, 78.233))) * 43758.5453);
           float glint = step(0.92 - spec * 0.38, sparkle) * step(0.08, spec) * uGlintStrength;
           outgoingLight += uSunColor * glint * 1.1;
+          ${
+            shared
+              ? `float _owLit = evalDistantShadowLit(vWaterWorldPos, vec3(0.0, 1.0, 0.0), 1.0);
+                 if (_owLit < 0.999) {
+                   float _ows = clamp(uShadowStrength, 0.0, 0.58);
+                   outgoingLight = mix(outgoingLight * mix(vec3(1.0), uShadowTint, _ows), outgoingLight, _owLit);
+                 }`
+              : ''
+          }
           #include <opaque_fragment>`,
         );
     };
@@ -222,7 +258,9 @@ export class WaterSystem {
       geo.setAttribute('position', new THREE.Float32BufferAttribute(surfPos, 3));
       geo.setAttribute('uv', new THREE.Float32BufferAttribute(surfUv, 2));
       geo.computeVertexNormals();
-      cg.add(new THREE.Mesh(geo, this.surfaceMat));
+      const surfMesh = new THREE.Mesh(geo, this.surfaceMat);
+      surfMesh.receiveShadow = true;
+      cg.add(surfMesh);
     }
     if (foamPos.length > 0) {
       const fg = new THREE.BufferGeometry();

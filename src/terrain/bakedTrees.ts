@@ -58,7 +58,21 @@ export const TREE_HYSTERESIS_M = 8; // prevents flicker when stepping across thr
 export const TREE_PREFETCH_MARGIN_M = 128; // load cells 2x64m before visible range
 export const TREE_ROOT_SINK_M = 0.65; // keeps bases grounded under coarse distant terrain LODs
 
+/** Far forest transition distances: detailed -> impostor -> full clumps -> sparse horizon clumps -> terrain canopy. */
+export const TREE_CLUMP_SPARSE_START_M = 1600;
+export const TREE_CANOPY_END_M = 2800;
+export const TREE_SPARSE_CLUMP_KEEP_FRAC = 0.52;
+
 export type BakedTreeTier = 'full' | 'billboard' | 'impostor';
+export type ForestDistanceLevel = 'detailed' | 'impostor' | 'clump' | 'canopy';
+
+export interface ForestDistanceLevelParams {
+  nearEndM?: number;
+  billboardEndM?: number;
+  clumpStartM?: number;
+  canopyEndM?: number;
+  hysteresisM?: number;
+}
 
 export interface TreeVisualSeed {
   /** Deterministic sprite variant 0..2 seeded strictly from tree ID + map seed. */
@@ -347,8 +361,8 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
     for (let gx = 0; gx < cols; gx++) {
       const jx = hashGrid01(gx, gz, seed ^ 0x13579bdf);
       const jz = hashGrid01(gx, gz, seed ^ 0x2468ace1);
-      const wx = -halfM + gx * step + (0.12 + jx * 0.76) * step;
-      const wz = baseZ + (0.12 + jz * 0.76) * step;
+      const wx = -halfM + gx * step + (0.03 + jx * 0.94) * step;
+      const wz = baseZ + (0.03 + jz * 0.94) * step;
       if (wx <= -halfM + 2 || wx >= halfM - 2 || wz <= -halfM + 2 || wz >= halfM - 2) continue;
 
       // Sample forest field
@@ -395,12 +409,21 @@ export function bakeTreesForMap(input: BakeTreesInput): BakedTreeData {
       }
 
       if (!gladeHandled) {
-        // Fast density pre-check before allocating full sample object
+        // Check all 4 bilinear cell corners before skipping so forest edges NEVER cut along grid lines
         const fn = forestField.size;
         const fxi = clamp(Math.floor(u * (fn - 1)), 0, fn - 1);
         const fzi = clamp(Math.floor(v * (fn - 1)), 0, fn - 1);
-        const roughD = forestField.density[fzi * fn + fxi];
-        if (roughD < 3) continue;
+        const fxi1 = Math.min(fn - 1, fxi + 1);
+        const fzi1 = Math.min(fn - 1, fzi + 1);
+        const row0 = fzi * fn;
+        const row1 = fzi1 * fn;
+        const roughMax = Math.max(
+          forestField.density[row0 + fxi],
+          forestField.density[row0 + fxi1],
+          forestField.density[row1 + fxi],
+          forestField.density[row1 + fxi1],
+        );
+        if (roughMax < 3) continue;
 
         const base = sampleForestFieldUV(forestField, u, v, weightsScratch);
         sampleDensity = base.density;
@@ -826,6 +849,69 @@ export function resolveTreeTierWithHysteresis(
   if (distM <= nearEndM) return 'full';
   if (distM <= billboardEndM) return 'billboard';
   return 'impostor';
+}
+
+/**
+ * Selects the 4-stage distant forest level with hysteresis so moving across boundaries never pops or flickers:
+ * - detailed: full 3D trees (0..150 m)
+ * - impostor: simplified single-card tree impostors (150..500 m)
+ * - clump: dense -> sparse larger clump impostors (500..1150 m)
+ * - canopy: soft terrain canopy colour + fog (>1150 m)
+ */
+export function selectForestDistanceLevel(
+  distM: number,
+  prevLevel?: ForestDistanceLevel,
+  params?: ForestDistanceLevelParams,
+): ForestDistanceLevel {
+  const nearEnd = params?.nearEndM ?? TREE_TIER_NEAR_END_M;
+  const bbEnd = Math.max(nearEnd + 1, params?.billboardEndM ?? TREE_TIER_BILLBOARD_END_M);
+  const clumpStart = Math.max(bbEnd, params?.clumpStartM ?? TREE_CLUMP_SPARSE_START_M);
+  const canopyEnd = Math.max(clumpStart + 1, params?.canopyEndM ?? TREE_CANOPY_END_M);
+  const h = Math.max(0, params?.hysteresisM ?? TREE_HYSTERESIS_M);
+
+  const d = Math.max(0, distM);
+  if (prevLevel === 'detailed') {
+    if (d <= nearEnd + h) return 'detailed';
+    if (d <= bbEnd + h) return 'impostor';
+    return d <= canopyEnd + h ? 'clump' : 'canopy';
+  }
+  if (prevLevel === 'impostor') {
+    if (d < nearEnd - h) return 'detailed';
+    if (d <= bbEnd + h) return 'impostor';
+    return d <= canopyEnd + h ? 'clump' : 'canopy';
+  }
+  if (prevLevel === 'clump') {
+    if (d < nearEnd - h) return 'detailed';
+    if (d < bbEnd - h) return 'impostor';
+    if (d <= canopyEnd + h) return 'clump';
+    return 'canopy';
+  }
+  if (prevLevel === 'canopy') {
+    if (d < nearEnd - h) return 'detailed';
+    if (d < bbEnd - h) return 'impostor';
+    if (d < canopyEnd - h) return 'clump';
+    return 'canopy';
+  }
+
+  if (d <= nearEnd) return 'detailed';
+  if (d <= bbEnd) return 'impostor';
+  if (d <= canopyEnd) return 'clump';
+  return 'canopy';
+}
+
+/**
+ * Deterministic filter selecting only prominent larger/taller tree clumps (~22% kept)
+ * to sit above the soft distant terrain canopy color without causing pixel noise.
+ */
+export function isProminentFarClump(
+  outlineSeed: number,
+  heightM: number,
+  treeCount: number,
+): boolean {
+  if (heightM < 13.5 || treeCount < 3) return false;
+  const sizeBoost = clamp((heightM - 13.5) / 14, 0, 0.25) + clamp((treeCount - 3) / 10, 0, 0.2);
+  const seedScore = clamp(outlineSeed, 0, 0.9999);
+  return seedScore >= 1.0 - (TREE_SPARSE_CLUMP_KEEP_FRAC + sizeBoost * 0.12);
 }
 
 /**

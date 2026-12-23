@@ -150,6 +150,7 @@ export class WorldManager {
     cameraPos: THREE.Vector3,
     origin: WorldOrigin,
     isTerrain: boolean,
+    baseElevM = 0,
   ): WorldFrameState {
     this.clock.update(dt);
     const clock = this.clock.getState();
@@ -157,7 +158,7 @@ export class WorldManager {
     const cel = computeCelestialState(origin.lat, origin.lon, clock.date, clock.hour, -2);
     const pal = samplePaletteByElevation(cel.sunElevationDeg, this.cfg.DAY_KEYFRAMES);
 
-    this.sky.update(dt, elapsed, cameraPos, pal, cel, weather, this.cfg);
+    this.sky.update(dt, elapsed, cameraPos, pal, cel, weather, this.cfg, baseElevM);
     const hasBaked = this.bakedTrees.hasBakedMap();
     const forestOn = isTerrain && this.cfg.ENABLE_DENSE_FOREST;
     this.vegetation.update(elapsed, weather, camera, cameraPos, isTerrain);
@@ -258,6 +259,17 @@ export class WorldManager {
       gladeAura,
       activeGladeId: gladeSample.site?.id ?? -1,
     };
+  }
+
+  getHiddenDuringMidShadowPass(): THREE.Object3D[] {
+    return [
+      this.sky.getRootObject(),
+      this.sky.getCloudWorldGroup(),
+      this.birds.getRootObject(),
+      this.particles.getRootObject(),
+      this.sunnyGladeFx.getRootObject(),
+      this.blobShadows.getRootObject(),
+    ];
   }
 
   dispose(): void {

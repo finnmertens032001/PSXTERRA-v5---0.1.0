@@ -167,6 +167,10 @@ export class AmbientParticles {
     this.posAttr.needsUpdate = true;
   }
 
+  getRootObject(): THREE.Object3D {
+    return this.points;
+  }
+
   dispose(): void {
     this.points.parent?.remove(this.points);
     this.points.geometry.dispose();

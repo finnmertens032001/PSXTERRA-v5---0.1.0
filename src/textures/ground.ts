@@ -212,18 +212,26 @@ function buildForestFloorTexture(size = 128): THREE.CanvasTexture {
   return finalizePixelTexture(canvas, ctx, EARTHY_TERRAIN_PALETTE, 0.4, 28, true);
 }
 
+function enableGroundMipmaps(tex: THREE.CanvasTexture): THREE.CanvasTexture {
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export function createGroundTextures(): GroundTextureSet {
-  const grimeOverlay = buildGrimeOverlay(128);
-  const forestCanopy = buildForestCanopyTexture(128);
-  const forestFloor = buildForestFloorTexture(128);
-  const grass = buildBiomeGround('grass');
-  const dirt = buildBiomeGround('dirt');
-  const mud = buildBiomeGround('mud');
-  const gravel = buildBiomeGround('gravel');
-  const snow = buildBiomeGround('snow');
-  const rock = buildBiomeGround('rock');
-  const sand = buildBiomeGround('sand');
-  const stoneFloor = buildStoneFloor(128);
+  const grimeOverlay = enableGroundMipmaps(buildGrimeOverlay(128));
+  const forestCanopy = enableGroundMipmaps(buildForestCanopyTexture(128));
+  const forestFloor = enableGroundMipmaps(buildForestFloorTexture(128));
+  const grass = enableGroundMipmaps(buildBiomeGround('grass'));
+  const dirt = enableGroundMipmaps(buildBiomeGround('dirt'));
+  const mud = enableGroundMipmaps(buildBiomeGround('mud'));
+  const gravel = enableGroundMipmaps(buildBiomeGround('gravel'));
+  const snow = enableGroundMipmaps(buildBiomeGround('snow'));
+  const rock = enableGroundMipmaps(buildBiomeGround('rock'));
+  const sand = enableGroundMipmaps(buildBiomeGround('sand'));
+  const stoneFloor = enableGroundMipmaps(buildStoneFloor(128));
 
   return {
     grimeOverlay,

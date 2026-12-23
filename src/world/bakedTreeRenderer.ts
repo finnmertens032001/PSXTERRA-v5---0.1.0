@@ -63,26 +63,9 @@ import type { WeatherState } from './weather';
 import { evaluateSnowAt } from './snowZones';
 
 const BAYER_GLSL = `
-float bayer4ThresholdBaked(vec2 fragCoord) {
-  int x = int(mod(fragCoord.x, 4.0));
-  int y = int(mod(fragCoord.y, 4.0));
-  int idx = x + y * 4;
-  if (idx == 0) return 0.0 / 16.0;
-  if (idx == 1) return 8.0 / 16.0;
-  if (idx == 2) return 2.0 / 16.0;
-  if (idx == 3) return 10.0 / 16.0;
-  if (idx == 4) return 12.0 / 16.0;
-  if (idx == 5) return 4.0 / 16.0;
-  if (idx == 6) return 14.0 / 16.0;
-  if (idx == 7) return 6.0 / 16.0;
-  if (idx == 8) return 3.0 / 16.0;
-  if (idx == 9) return 11.0 / 16.0;
-  if (idx == 10) return 1.0 / 16.0;
-  if (idx == 11) return 9.0 / 16.0;
-  if (idx == 12) return 15.0 / 16.0;
-  if (idx == 13) return 7.0 / 16.0;
-  if (idx == 14) return 13.0 / 16.0;
-  return 5.0 / 16.0;
+float worldDitherThreshold(vec3 worldPos, float cellScale) {
+  vec3 cell = floor(worldPos * cellScale + 0.5);
+  return fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
 }
 `;
 
@@ -262,7 +245,7 @@ function makeBakedTierMaterial(
     side: isTrunk ? THREE.FrontSide : THREE.DoubleSide,
   });
   mat.customProgramCacheKey = () =>
-    `psx-baked-tree-v4-${tier}-${swayAmp.toFixed(2)}-${snowMap ? 'sn' : 'ns'}-${isDeciduous ? 'dec' : 'evg'}`;
+    `psx-baked-tree-v6-${tier}-${swayAmp.toFixed(2)}-${snowMap ? 'sn' : 'ns'}-${isDeciduous ? 'dec' : 'evg'}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = u.uWindTime;
     shader.uniforms.uWindDir = u.uWindDir;
@@ -291,10 +274,10 @@ function makeBakedTierMaterial(
         ? `
           float colIdx = aTreeInfo.x;
           float rowIdx = aTreeInfo.y;
-          float u0 = colIdx / ${BILLBOARD_ATLAS_COLS.toFixed(1)} + ${(1.0 / bbAtlasW).toFixed(6)};
-          float u1 = (colIdx + 1.0) / ${BILLBOARD_ATLAS_COLS.toFixed(1)} - ${(1.0 / bbAtlasW).toFixed(6)};
-          float v1 = 1.0 - rowIdx / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} - ${(0.5 / bbAtlasH).toFixed(6)};
-          float v0 = 1.0 - (rowIdx + 1.0) / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} + ${(0.5 / bbAtlasH).toFixed(6)};
+          float u0 = colIdx / ${BILLBOARD_ATLAS_COLS.toFixed(1)} + ${(1.5 / bbAtlasW).toFixed(6)};
+          float u1 = (colIdx + 1.0) / ${BILLBOARD_ATLAS_COLS.toFixed(1)} - ${(1.5 / bbAtlasW).toFixed(6)};
+          float v1 = 1.0 - rowIdx / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} - ${(1.5 / bbAtlasH).toFixed(6)};
+          float v0 = 1.0 - (rowIdx + 1.0) / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} + ${(1.5 / bbAtlasH).toFixed(6)};
           #ifdef USE_MAP
             vMapUv = vec2(mix(u0, u1, clamp(uv.x, 0.0, 1.0)), mix(v0, v1, clamp(uv.y, 0.0, 1.0)));
           #endif
@@ -303,10 +286,10 @@ function makeBakedTierMaterial(
           ? `
           float colIdx = aTreeInfo.x;
           float rowIdx = aTreeInfo.y;
-          float u0 = colIdx / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} + ${(0.5 / impAtlasW).toFixed(6)};
-          float u1 = (colIdx + 1.0) / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} - ${(0.5 / impAtlasW).toFixed(6)};
-          float v1 = 1.0 - rowIdx / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} - ${(0.5 / impAtlasH).toFixed(6)};
-          float v0 = 1.0 - (rowIdx + 1.0) / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} + ${(0.5 / impAtlasH).toFixed(6)};
+          float u0 = colIdx / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} + ${(1.5 / impAtlasW).toFixed(6)};
+          float u1 = (colIdx + 1.0) / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} - ${(1.5 / impAtlasW).toFixed(6)};
+          float v1 = 1.0 - rowIdx / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} - ${(1.5 / impAtlasH).toFixed(6)};
+          float v0 = 1.0 - (rowIdx + 1.0) / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} + ${(1.5 / impAtlasH).toFixed(6)};
           #ifdef USE_MAP
             vMapUv = vec2(mix(u0, u1, clamp(uv.x, 0.0, 1.0)), mix(v0, v1, clamp(uv.y, 0.0, 1.0)));
           #endif
@@ -325,12 +308,13 @@ function makeBakedTierMaterial(
           attribute float aSnowFrost;
           varying vec4 vTreeInfo;
           varying float vSnowFrost;
+          varying float vAnchorDist;
           varying vec2 vQuadUv;
           varying vec3 vBakedWorldPos;
           varying vec3 vWorldRight;
           varying vec3 vRightView;
           varying vec3 vUpView;
-          ${isImpostor ? 'attribute vec4 aBlockColor; attribute vec2 aBlockShape; varying vec4 vBlockColor; varying vec2 vBlockShape;' : ''}`,
+          ${isImpostor ? 'attribute vec4 aBlockColor; attribute vec2 aBlockShape; varying vec4 vBlockColor; varying vec2 vBlockShape; varying float vImpEnd;' : ''}`,
         )
         .replace(
           '#include <uv_vertex>',
@@ -350,6 +334,7 @@ function makeBakedTierMaterial(
             float instH = length(instanceMatrix[1].xyz);
             vec2 toCam = uCameraPos.xz - instAnchor.xz;
             float toCamLen = max(0.001, length(toCam));
+            vAnchorDist = toCamLen;
             vec2 fwd = toCam / toCamLen;
             vec2 right = vec2(fwd.y, -fwd.x);
             vec3 localBill = vec3(
@@ -361,11 +346,21 @@ function makeBakedTierMaterial(
             vWorldRight = vec3(right.x, 0.0, right.y);
             vRightView = normalize((viewMatrix * vec4(vWorldRight, 0.0)).xyz);
             vUpView = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+            ${
+              isImpostor
+                ? `float denseEnd = min(uViewEnd, max(uBillboardEnd + 1600.0, uViewEnd * 0.58));
+                   float sizeBoost = clamp((instH - 12.0) / 14.0, 0.0, 0.30);
+                   bool isProminent = (instH >= 11.0 && aBlockColor.a >= (0.44 - sizeBoost * 0.24));
+                   vImpEnd = isProminent ? uViewEnd : denseEnd;`
+                : ''
+            }
           #else
             vBakedWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+            vAnchorDist = length(vBakedWorldPos.xz - uCameraPos.xz);
             vWorldRight = vec3(1.0, 0.0, 0.0);
             vRightView = vec3(1.0, 0.0, 0.0);
             vUpView = vec3(0.0, 1.0, 0.0);
+            ${isImpostor ? 'vImpEnd = uViewEnd;' : ''}
           #endif`,
         )
         .replace(
@@ -374,7 +369,8 @@ function makeBakedTierMaterial(
             vec4 mvPosition = viewMatrix * vec4(vBakedWorldPos, 1.0);
             ${
               isImpostor
-                ? `if (toCamLen < uBillboardEnd - uFadeHalf || toCamLen > uViewEnd + instW) {
+                ? `float impFadeStart = max(uBillboardEnd - 45.0, 0.0);
+                   if (toCamLen < impFadeStart || toCamLen > vImpEnd + instW) {
                      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
                    } else {
                      gl_Position = projectionMatrix * mvPosition;
@@ -390,6 +386,7 @@ function makeBakedTierMaterial(
         .replace(
           '#include <common>',
           `#include <common>
+          uniform vec3 uCameraPos;
           uniform float uWindTime;
           uniform vec2 uWindDir;
           uniform float uWindStrength;
@@ -397,6 +394,7 @@ function makeBakedTierMaterial(
           attribute vec4 aTreeInfo;
           ${!isTrunk ? 'attribute float aSnowFrost; varying float vSnowFrost;' : ''}
           varying vec4 vTreeInfo;
+          varying float vAnchorDist;
           varying vec2 vQuadUv;
           varying vec3 vBakedWorldPos;`,
         )
@@ -432,36 +430,43 @@ function makeBakedTierMaterial(
           vec4 bwPos4 = vec4(transformed, 1.0);
           #ifdef USE_INSTANCING
             bwPos4 = instanceMatrix * bwPos4;
+            vAnchorDist = length(instanceMatrix[3].xz - uCameraPos.xz);
+          #else
+            vAnchorDist = length((modelMatrix * bwPos4).xz - uCameraPos.xz);
           #endif
           vBakedWorldPos = (modelMatrix * bwPos4).xyz;`,
         );
     }
 
-    // Mathematically complementary Bayer 4x4 cross-fade (short span so trees never look see-through)
+    // Complementary world-position dither cross-fades (stable when moving/rotating, zero popping or ring)
     const fadeCode =
       tier === 'full' || tier === 'trunk'
         ? `
-          float camD = length(vBakedWorldPos.xz - uCameraPos.xz);
-          if (camD >= uNearEnd + uFadeHalf) discard;
-          float b = bayer4ThresholdBaked(gl_FragCoord.xy);
-          float tNear = smoothstep(uNearEnd - uFadeHalf, uNearEnd + uFadeHalf, camD);
+          float fadeNear = max(uFadeHalf, 24.0);
+          float camD = vAnchorDist;
+          if (camD >= uNearEnd + fadeNear) discard;
+          float b = worldDitherThreshold(vBakedWorldPos, 0.75);
+          float tNear = smoothstep(uNearEnd - fadeNear, uNearEnd + fadeNear, camD);
           if (b < tNear) discard;
         `
         : tier === 'billboard'
           ? `
-          float camD = length(vBakedWorldPos.xz - uCameraPos.xz);
-          if (camD < uNearEnd - uFadeHalf || camD >= uBillboardEnd + uFadeHalf) discard;
-          float b = bayer4ThresholdBaked(gl_FragCoord.xy);
-          float tNear = smoothstep(uNearEnd - uFadeHalf, uNearEnd + uFadeHalf, camD);
-          float tFar = smoothstep(uBillboardEnd - uFadeHalf, uBillboardEnd + uFadeHalf, camD);
+          float fadeNear = max(uFadeHalf, 24.0);
+          float fadeFar = max(uFadeHalf, 45.0);
+          float camD = vAnchorDist;
+          if (camD < uNearEnd - fadeNear || camD >= uBillboardEnd + fadeFar) discard;
+          float b = worldDitherThreshold(vBakedWorldPos, 0.75);
+          float tNear = smoothstep(uNearEnd - fadeNear, uNearEnd + fadeNear, camD);
+          float tFar = smoothstep(uBillboardEnd - fadeFar, uBillboardEnd + fadeFar, camD);
           if (b >= tNear || b < tFar) discard;
         `
           : `
-          float camD = length(vBakedWorldPos.xz - uCameraPos.xz);
-          if (camD < uBillboardEnd - uFadeHalf || camD >= uViewEnd) discard;
-          float b = bayer4ThresholdBaked(gl_FragCoord.xy);
-          float tFar = smoothstep(uBillboardEnd - uFadeHalf, uBillboardEnd + uFadeHalf, camD);
-          float tView = smoothstep(uViewEnd - 120.0, uViewEnd, camD);
+          float fadeFar = max(uFadeHalf, 45.0);
+          float camD = vAnchorDist;
+          if (camD < uBillboardEnd - fadeFar || camD >= vImpEnd) discard;
+          float b = worldDitherThreshold(vBakedWorldPos, 0.75);
+          float tFar = smoothstep(uBillboardEnd - fadeFar, uBillboardEnd + fadeFar, camD);
+          float tView = smoothstep(max(uBillboardEnd + 120.0, vImpEnd - max(260.0, vImpEnd * 0.14)), vImpEnd, camD);
           if (b >= tFar || b < tView) discard;
         `;
 
@@ -498,30 +503,48 @@ function makeBakedTierMaterial(
         float sunSide = clamp(dot(vWorldRight, uSunDir), -1.0, 1.0) * (vQuadUv.x - 0.5) * 2.0;
         float topLit = smoothstep(0.32, 0.95, crownH);
         float baseDark = smoothstep(0.42, 0.02, crownH);
-        float sunBoost = max(0.0, sunSide) * 0.12 * (1.0 - baseDark * 0.55) * (1.0 - uNightFactor * 0.65);
-        float shadeDim = max(0.0, -sunSide) * 0.12 * (1.0 - uNightFactor * 0.55);
+        float sunBoost = max(0.0, sunSide) * 0.10 * (1.0 - baseDark * 0.55) * (1.0 - uNightFactor * 0.65);
+        float shadeDim = max(0.0, -sunSide) * 0.10 * (1.0 - uNightFactor * 0.55);
         float texLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
-        float gapShade = 1.0 - (1.0 - smoothstep(0.05, 0.17, texLum)) * 0.15;
-        float crownShade = (0.94 - baseDark * 0.16 + topLit * 0.09 + sunBoost - shadeDim) * gapShade;
+        float gapShade = 1.0 - (1.0 - smoothstep(0.05, 0.17, texLum)) * 0.12;
+        float crownShade = (0.95 - baseDark * 0.13 + topLit * 0.08 + sunBoost - shadeDim) * gapShade;
         diffuseColor.rgb *= crownShade;
-        float ridgeSep = topLit * (0.55 + 0.45 * max(0.0, sunSide));
       `
           : `
-        vec3 relTint = clamp(vBlockColor.rgb / vec3(0.27, 0.43, 0.22), vec3(0.55), vec3(2.0));
-        diffuseColor.rgb *= mix(vec3(1.0), relTint, 0.72);
+        vec3 relTint = clamp(vBlockColor.rgb / vec3(0.27, 0.43, 0.22), vec3(0.60), vec3(1.85));
+        diffuseColor.rgb *= mix(vec3(1.0), relTint, 0.62);
         diffuseColor.rgb = applyTreeVariation(diffuseColor.rgb, vTreeInfo.z, vTreeInfo.w);
         float crownH = clamp(vQuadUv.y / max(0.45, topCut), 0.0, 1.0);
         float sunSide = clamp(dot(vWorldRight, uSunDir), -1.0, 1.0) * (vQuadUv.x - 0.5) * 2.0;
         float topLit = smoothstep(0.34, 0.96, crownH);
         float baseDark = smoothstep(0.44, 0.02, crownH);
-        float sunBoost = max(0.0, sunSide) * 0.12 * (1.0 - baseDark * 0.55) * (1.0 - uNightFactor * 0.65);
-        float shadeDim = max(0.0, -sunSide) * 0.12 * (1.0 - uNightFactor * 0.55);
-        float gapShade = 1.0 - impValley * 0.22;
-        float peakLift = (1.0 - impValley) * topLit * 0.10;
-        float crownShade = (0.94 - baseDark * 0.17 + topLit * 0.08 + peakLift + sunBoost - shadeDim) * gapShade;
+        float sunBoost = max(0.0, sunSide) * 0.08 * (1.0 - baseDark * 0.55) * (1.0 - uNightFactor * 0.65);
+        float shadeDim = max(0.0, -sunSide) * 0.08 * (1.0 - uNightFactor * 0.55);
+        float gapShade = 1.0 - impValley * 0.14;
+        float peakLift = (1.0 - impValley) * topLit * 0.07;
+        float crownShade = (0.95 - baseDark * 0.12 + topLit * 0.06 + peakLift + sunBoost - shadeDim) * gapShade;
         diffuseColor.rgb *= crownShade;
-        float ridgeSep = topLit * (1.0 - impValley * 0.65) * (0.55 + 0.45 * max(0.0, sunSide));
       `;
+
+    const contrastAndFogBlock = `#ifdef USE_FOG
+            float distBlend = smoothstep(320.0, 1600.0, vAnchorDist);
+            vec3 forestTarget = vec3(0.052, 0.092, 0.060);
+            ${
+              !isTrunk
+                ? `float snowTintW = (uSnowEnabled > 0.5) ? clamp(vSnowFrost, 0.0, 1.0) * 0.52 : 0.0;
+                   forestTarget = mix(forestTarget, vec3(0.105, 0.140, 0.165), snowTintW);`
+                : ''
+            }
+            float cLuma = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));
+            vec3 compressed = mix(gl_FragColor.rgb, vec3(cLuma), distBlend * 0.36);
+            gl_FragColor.rgb = mix(compressed, forestTarget, distBlend * 0.44);
+            #ifdef FOG_EXP2
+              float fogFactor = 1.0 - exp( - fogDensity * fogDensity * vFogDepth * vFogDepth );
+            #else
+              float fogFactor = smoothstep( fogNear, fogFar, vFogDepth );
+            #endif
+            gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, fogFactor );
+          #endif`;
 
     let frag = shader.fragmentShader
       .replace(
@@ -541,10 +564,11 @@ function makeBakedTierMaterial(
         ${snowMap ? 'uniform sampler2D uSnowMap;' : ''}
         varying vec4 vTreeInfo;
         ${!isTrunk ? 'varying float vSnowFrost;' : ''}
+        varying float vAnchorDist;
         varying vec2 vQuadUv;
         varying vec3 vBakedWorldPos;
         ${isBillboard ? 'varying vec3 vWorldRight; varying vec3 vRightView; varying vec3 vUpView;' : ''}
-        ${isImpostor ? 'varying vec4 vBlockColor; varying vec2 vBlockShape;' : ''}
+        ${isImpostor ? 'varying vec4 vBlockColor; varying vec2 vBlockShape; varying float vImpEnd;' : ''}
         ${BAYER_GLSL}
         ${TREE_VARIATION_GLSL}`,
       )
@@ -557,7 +581,7 @@ function makeBakedTierMaterial(
                 vec4 snowTex = texture2D( uSnowMap, vMapUv );
                 ${
                   isDeciduous
-                    ? `float swapB = bayer4ThresholdBaked(gl_FragCoord.xy);
+                    ? `float swapB = worldDitherThreshold(vBakedWorldPos, 6.0);
                        float leafKeep = 1.0 - smoothstep(0.18, 0.72, vSnowFrost);
                        vec4 pickTex = (swapB < leafKeep) ? baseTex : snowTex;
                        diffuseColor *= pickTex;`
@@ -578,7 +602,7 @@ function makeBakedTierMaterial(
                   float bbRow = vTreeInfo.y;
                   bool isDecRow = (bbRow > 0.5 && bbRow < 2.5) || (bbRow > 4.5 && bbRow < 6.5);
                   if (isDecRow) {
-                    float swapB = bayer4ThresholdBaked(gl_FragCoord.xy);
+                    float swapB = worldDitherThreshold(vBakedWorldPos, 1.5);
                     float leafKeep = 1.0 - smoothstep(0.18, 0.72, vSnowFrost);
                     diffuseColor *= (swapB < leafKeep) ? baseTex : snowTex;
                   } else {
@@ -622,7 +646,8 @@ function makeBakedTierMaterial(
             diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.36, 1.26, 0.78) + vec3(0.08, 0.07, 0.015), gm * ${isTrunk ? '0.45' : '0.72'});
           }
         }`,
-      );
+      )
+      .replace('#include <fog_fragment>', contrastAndFogBlock);
 
     if (isBillboard) {
       // Gently curve view-space billboard normal toward 3D crown top & flanks without over-brightening ambient sky hemisphere
@@ -641,27 +666,8 @@ function makeBakedTierMaterial(
             float nTexLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
             float nGap = clamp(smoothstep(0.44, 0.04, vQuadUv.y) * 0.65 + (1.0 - smoothstep(0.04, 0.16, nTexLum)) * 0.35, 0.0, 1.0);
             outgoingLight *= mix(1.0, mix(0.82, 1.12, nRidgeRim) * (1.0 - nGap * 0.24), nightW);
-            ${
-              isImpostor
-                ? `float farMask = smoothstep(uBillboardEnd - 40.0, uBillboardEnd + 220.0, camD);
-                   outgoingLight += vec3(0.0025, 0.0042, 0.0080) * (nRidgeRim * (1.0 - impValley * 0.6) * farMask * nightW);`
-                : ''
-            }
           }
           #include <envmap_fragment>`,
-        )
-        .replace(
-          '#include <fog_fragment>',
-          `#ifdef USE_FOG
-            #ifdef FOG_EXP2
-              float fogFactor = 1.0 - exp( - fogDensity * fogDensity * vFogDepth * vFogDepth );
-            #else
-              float fogFactor = smoothstep( fogNear, fogFar, vFogDepth );
-            #endif
-            float ridgeKeep = clamp(ridgeSep * 0.18 * (1.0 - uNightFactor * 0.25), 0.0, 0.18);
-            float shapedFog = clamp(fogFactor * (1.0 - ridgeKeep * (1.0 - fogFactor * 0.42)), 0.0, 1.0);
-            gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, shapedFog );
-          #endif`,
         );
     } else if (!isTrunk) {
       // Subtle matching base-to-crown night shading on Tier 1 foliage so 150 m night seam is invisible
@@ -680,13 +686,54 @@ function makeBakedTierMaterial(
   return mat;
 }
 
-function makeDepthMat(map: THREE.Texture): THREE.MeshDepthMaterial {
-  return new THREE.MeshDepthMaterial({
+function makeAnimatedDepthMat(
+  map: THREE.Texture,
+  u: BakedUniforms,
+  swayAmp: number,
+  tag: string,
+): THREE.MeshDepthMaterial {
+  const mat = new THREE.MeshDepthMaterial({
     depthPacking: THREE.RGBADepthPacking,
     map,
     alphaTest: 0.45,
     side: THREE.DoubleSide,
   });
+  mat.customProgramCacheKey = () => `psx-baked-depth-v2-${tag}-${swayAmp.toFixed(3)}`;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = u.uWindTime;
+    shader.uniforms.uWindDir = u.uWindDir;
+    shader.uniforms.uWindStrength = u.uWindStrength;
+    shader.uniforms.uSwayAmp = { value: swayAmp };
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uWindTime;
+        uniform vec2 uWindDir;
+        uniform float uWindStrength;
+        uniform float uSwayAmp;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        ${
+          swayAmp > 0
+            ? `
+          float weight = clamp(uv.y, 0.0, 1.0);
+          float phase = 0.0;
+          #ifdef USE_INSTANCING
+            phase = instanceMatrix[3].x * 0.11 + instanceMatrix[3].z * 0.15;
+          #endif
+          float gust = sin(uWindTime * 1.9 + phase) * 0.65 + sin(uWindTime * 3.8 + phase * 1.7) * 0.35;
+          float sway = gust * weight * weight * uSwayAmp * uWindStrength;
+          transformed.x += uWindDir.x * sway;
+          transformed.z += uWindDir.y * sway;
+        `
+            : ''
+        }`,
+      );
+  };
+  return mat;
 }
 
 const _m4 = new THREE.Matrix4();
@@ -804,20 +851,24 @@ export class BakedTreeRenderer {
       bbAtlasMat, impAtlasMat,
     );
 
-    const cDepth = makeDepthMat(foliage.conifer);
-    const bDepth = makeDepthMat(foliage.broadleaf);
-    const brDepth = makeDepthMat(foliage.birch);
-    const dDepth = makeDepthMat(foliage.dwarfPine);
-    this.depthMats.push(cDepth, bDepth, brDepth, dDepth);
+    const cDepth = makeAnimatedDepthMat(foliage.conifer, this.uniforms, 0.032, 'conifer');
+    const bDepth = makeAnimatedDepthMat(foliage.broadleaf, this.uniforms, 0.036, 'broadleaf');
+    const brDepth = makeAnimatedDepthMat(foliage.birch, this.uniforms, 0.04, 'birch');
+    const dDepth = makeAnimatedDepthMat(foliage.dwarfPine, this.uniforms, 0.025, 'dwarf');
+    const pDepth = makeAnimatedDepthMat(foliage.pine, this.uniforms, 0.028, 'pine');
+    const wDepth = makeAnimatedDepthMat(foliage.willow, this.uniforms, 0.055, 'willow');
+    const aDepth = makeAnimatedDepthMat(foliage.autumnBroadleaf, this.uniforms, 0.036, 'autumn');
+    const deadDepth = makeAnimatedDepthMat(foliage.deadTree, this.uniforms, 0.008, 'dead');
+    this.depthMats.push(cDepth, bDepth, brDepth, dDepth, pDepth, wDepth, aDepth, deadDepth);
 
     this.t1Conifers = this.createBucket(this.cardGeo, coniferMat, 4096, true, false, cDepth, true, true);
     this.t1Broads = this.createBucket(this.cardGeo, broadMat, 4096, true, false, bDepth, true, true);
     this.t1Birches = this.createBucket(this.cardGeo, birchMat, 2048, true, false, brDepth, true, true);
     this.t1Dwarves = this.createBucket(this.cardGeo, dwarfMat, 1024, true, false, dDepth, true, true);
-    this.t1Pines = this.createBucket(this.cardGeo, pineMat, 2048, true, false, cDepth, true, true);
-    this.t1Willows = this.createBucket(this.cardGeo, willowMat, 512, true, false, bDepth, true, true);
-    this.t1Autumns = this.createBucket(this.cardGeo, autumnMat, 2048, true, false, bDepth, true, true);
-    this.t1DeadTrees = this.createBucket(this.cardGeo, deadMat, 1024, true, false, undefined, false, true);
+    this.t1Pines = this.createBucket(this.cardGeo, pineMat, 2048, true, false, pDepth, true, true);
+    this.t1Willows = this.createBucket(this.cardGeo, willowMat, 512, true, false, wDepth, true, true);
+    this.t1Autumns = this.createBucket(this.cardGeo, autumnMat, 2048, true, false, aDepth, true, true);
+    this.t1DeadTrees = this.createBucket(this.cardGeo, deadMat, 1024, true, false, deadDepth, true, true);
     this.t1Trunks = this.createBucket(this.trunkGeo, trunkMat, 8192, true, false, undefined, true, false);
 
     this.t2Billboards = this.createBucket(this.billboardGeo, bbAtlasMat, 24576, true, false, undefined, false, true);
@@ -1082,6 +1133,7 @@ export class BakedTreeRenderer {
     this.t1Pines.mesh.castShadow = cast;
     this.t1Willows.mesh.castShadow = cast;
     this.t1Autumns.mesh.castShadow = cast;
+    this.t1DeadTrees.mesh.castShadow = cast;
     this.t1Trunks.mesh.castShadow = cast;
   }
 
@@ -1570,7 +1622,7 @@ export class BakedTreeRenderer {
     const billboardEnd = this.getEffectiveBillboardEnd();
     const viewEnd = this.getEffectiveViewEnd();
     const halfDiag = TREE_CELL_M * 0.72;
-    const crossPad = TREE_FADE_HALF_M + TREE_HYSTERESIS_M + 4;
+    const crossPad = Math.max(TREE_FADE_HALF_M, 48) + TREE_HYSTERESIS_M + 4;
 
     let fullTrees = 0;
     let billboards = 0;

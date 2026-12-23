@@ -2,7 +2,6 @@
  * Sunny Glade Golden Hour atmospheric FX (strictly dormant outside Golden Hour):
  * - Diagonal crepuscular sunbeams (god rays) aligned to the real sun direction
  *   pouring through the framing canopy into the meadow clearing
- * - Soft drifting golden light haze hovering low across the sunlit grass
  * - Luminous golden pollen motes & nostalgic butterflies drifting over the glade
  */
 
@@ -97,38 +96,6 @@ void main() {
 }
 `;
 
-const HAZE_VERT = /* glsl */ `
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
-`;
-
-const HAZE_FRAG = /* glsl */ `
-precision highp float;
-uniform float uIntensity;
-uniform float uTime;
-uniform vec3 uColor;
-varying vec2 vUv;
-
-void main() {
-  vec2 d = (vUv - 0.5) * 2.0;
-  vec2 warp = vec2(
-    sin(d.y * 2.6 + uTime * 0.18) * 0.22 + cos(d.x * 3.4 - uTime * 0.12) * 0.14,
-    cos(d.x * 2.8 - uTime * 0.16) * 0.22 + sin(d.y * 3.1 + uTime * 0.14) * 0.14
-  );
-  float dist = length(d + warp);
-  float edge = 1.0 - smoothstep(0.25, 0.92, dist);
-  float w1 = sin((vUv.x * 7.5 + vUv.y * 3.2) + uTime * 0.15) * 0.5 + 0.5;
-  float w2 = cos((vUv.y * 8.2 - vUv.x * 4.4) - uTime * 0.12) * 0.5 + 0.5;
-  float wisp = smoothstep(0.28, 0.88, w1 * 0.6 + w2 * 0.4);
-  float alpha = edge * wisp * uIntensity * 0.06;
-  if (alpha < 0.004) discard;
-  gl_FragColor = vec4(uColor, alpha);
-}
-`;
-
 interface RayEntry {
   group: THREE.Group;
   mat: THREE.ShaderMaterial;
@@ -160,8 +127,6 @@ export class SunnyGladeFx {
   private readonly moteMat: THREE.ShaderMaterial;
   private readonly motePosAttr: THREE.BufferAttribute;
   private readonly motes: MoteEntry[] = [];
-  private readonly hazeMesh: THREE.Mesh;
-  private readonly hazeMat: THREE.ShaderMaterial;
   private readonly sampler: HeightSampler;
   private activeSiteId = -1;
   private readonly rayCount = 10;
@@ -218,25 +183,6 @@ export class SunnyGladeFx {
         phase: hash1D(i, 9787) * Math.PI * 2,
       });
     }
-
-    // Soft floating golden meadow haze sheet
-    const hazeGeo = new THREE.PlaneGeometry(1, 1);
-    hazeGeo.rotateX(-Math.PI / 2);
-    this.hazeMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uIntensity: { value: 0 },
-        uTime: { value: 0 },
-        uColor: { value: new THREE.Color(0xffe5a8) },
-      },
-      vertexShader: HAZE_VERT,
-      fragmentShader: HAZE_FRAG,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-    });
-    this.hazeMesh = new THREE.Mesh(hazeGeo, this.hazeMat);
-    this.root.add(this.hazeMesh);
 
     // Extra luminous golden dust motes & pastel butterflies drifting over the meadow
     const moteCount = 120;
@@ -356,13 +302,7 @@ export class SunnyGladeFx {
       r.mat.uniforms.uTime.value = elapsed;
     }
 
-    // Grounded soft golden mist hovering gently across the clearing basin
     const centerY = this.sampler.heightAt(best.cx, best.cz) ?? 0;
-    this.hazeMesh.position.set(best.cx, centerY + 3.2, best.cz);
-    this.hazeMesh.rotation.set(0, -best.angle, 0);
-    this.hazeMesh.scale.set(spanX * 2.15, 1, spanZ * 2.15);
-    this.hazeMat.uniforms.uIntensity.value = intensity;
-    this.hazeMat.uniforms.uTime.value = elapsed;
 
     // Drifting golden dust motes & butterflies
     this.activeSiteId = best.id;
@@ -392,12 +332,14 @@ export class SunnyGladeFx {
     return this.activeSiteId;
   }
 
+  getRootObject(): THREE.Object3D {
+    return this.root;
+  }
+
   dispose(): void {
     this.root.parent?.remove(this.root);
     this.rayGeo.dispose();
     for (const r of this.rays) r.mat.dispose();
-    this.hazeMesh.geometry.dispose();
-    this.hazeMat.dispose();
     this.motePoints.geometry.dispose();
     this.moteMat.dispose();
   }

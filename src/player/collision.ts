@@ -9,6 +9,7 @@
 import type { AppConfig } from '../config';
 import { clamp, degToRad, lerp } from '../core/math';
 import type { HeightSampler } from '../terrain/heightSampler';
+import { computeCloudFlightCeiling, resolveCloudFlySpeed } from '../world/sky/cloudSystem';
 import type { PlayerControls } from './controls';
 import {
   computeWadeFactors,
@@ -172,7 +173,9 @@ export function stepPlayer(
   }
 
   if (controls.flyMode) {
-    const speed = inp.run ? cfg.FLY_SPEED_MPS * 2.2 : cfg.FLY_SPEED_MPS;
+    const altHere = Math.max(0, state.y - groundHere);
+    const baseSpeed = inp.run ? cfg.FLY_SPEED_MPS * 2.2 : cfg.FLY_SPEED_MPS;
+    const speed = resolveCloudFlySpeed(baseSpeed, altHere);
     state.x += moveX * speed * dt;
     state.z += moveZ * speed * dt;
     applySlidingBorderClamp(state, worldBounds);
@@ -180,8 +183,11 @@ export function stepPlayer(
     if (inp.jump) moveY += 1;
     if (inp.crouch) moveY -= 1;
     state.y += moveY * speed * 0.65 * dt;
-    const minY = (flatGroundY !== undefined ? flatGroundY : sampler.heightAt(state.x, state.z) ?? groundHere) + 1.0;
+    const localG = flatGroundY !== undefined ? flatGroundY : sampler.heightAt(state.x, state.z) ?? groundHere;
+    const minY = localG + 1.0;
+    const maxY = computeCloudFlightCeiling(localG);
     if (state.y < minY) state.y = minY;
+    if (state.y > maxY) state.y = maxY;
     state.grounded = false;
     state.vy = 0;
     state.slopeDeg = 0;

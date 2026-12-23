@@ -36,6 +36,10 @@ import {
   type ForestSpeciesCode,
 } from '../world/forestField';
 import {
+  SHADOW_RECEIVER_HELPERS_GLSL,
+  SHADOW_RECEIVER_UNIFORMS_GLSL,
+} from '../world/shadowShaders';
+import {
   TREE_CELL_M,
   TREE_FADE_HALF_M,
   TREE_ROOT_SINK_M,
@@ -58,26 +62,9 @@ const RADIAL_FRACS: readonly number[] = [
 const SIDE_SEGS = 128;
 
 const BAYER_OUTER_GLSL = `
-float bayer4ThresholdOuter(vec2 fragCoord) {
-  int x = int(mod(fragCoord.x, 4.0));
-  int y = int(mod(fragCoord.y, 4.0));
-  int idx = x + y * 4;
-  if (idx == 0) return 0.0 / 16.0;
-  if (idx == 1) return 8.0 / 16.0;
-  if (idx == 2) return 2.0 / 16.0;
-  if (idx == 3) return 10.0 / 16.0;
-  if (idx == 4) return 12.0 / 16.0;
-  if (idx == 5) return 4.0 / 16.0;
-  if (idx == 6) return 14.0 / 16.0;
-  if (idx == 7) return 6.0 / 16.0;
-  if (idx == 8) return 3.0 / 16.0;
-  if (idx == 9) return 11.0 / 16.0;
-  if (idx == 10) return 1.0 / 16.0;
-  if (idx == 11) return 9.0 / 16.0;
-  if (idx == 12) return 15.0 / 16.0;
-  if (idx == 13) return 7.0 / 16.0;
-  if (idx == 14) return 13.0 / 16.0;
-  return 5.0 / 16.0;
+float worldDitherThresholdOuter(vec3 worldPos, float cellScale) {
+  vec3 cell = floor(worldPos * cellScale + 0.5);
+  return fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
 }
 `;
 
@@ -367,7 +354,7 @@ function makeOuterBillboardMaterial(
     side: THREE.DoubleSide,
     fog: true,
   });
-  mat.customProgramCacheKey = () => `psx-outer-tree-v3-${kind}`;
+  mat.customProgramCacheKey = () => `psx-outer-tree-v5-${kind}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uCameraPos = u.uCameraPos;
     shader.uniforms.uSunDir = u.uSunDir;
@@ -388,10 +375,10 @@ function makeOuterBillboardMaterial(
       ? `
         float colIdx = aTreeInfo.x;
         float rowIdx = aTreeInfo.y;
-        float u0 = colIdx / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} + ${(0.5 / impAtlasW).toFixed(6)};
-        float u1 = (colIdx + 1.0) / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} - ${(0.5 / impAtlasW).toFixed(6)};
-        float v1 = 1.0 - rowIdx / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} - ${(0.5 / impAtlasH).toFixed(6)};
-        float v0 = 1.0 - (rowIdx + 1.0) / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} + ${(0.5 / impAtlasH).toFixed(6)};
+        float u0 = colIdx / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} + ${(1.5 / impAtlasW).toFixed(6)};
+        float u1 = (colIdx + 1.0) / ${IMPOSTOR_ATLAS_COLS.toFixed(1)} - ${(1.5 / impAtlasW).toFixed(6)};
+        float v1 = 1.0 - rowIdx / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} - ${(1.5 / impAtlasH).toFixed(6)};
+        float v0 = 1.0 - (rowIdx + 1.0) / ${IMPOSTOR_ATLAS_ROWS.toFixed(1)} + ${(1.5 / impAtlasH).toFixed(6)};
         #ifdef USE_MAP
           vMapUv = vec2(mix(u0, u1, clamp(uv.x, 0.0, 1.0)), mix(v0, v1, clamp(uv.y, 0.0, 1.0)));
         #endif
@@ -399,10 +386,10 @@ function makeOuterBillboardMaterial(
       : `
         float colIdx = aTreeInfo.x;
         float rowIdx = aTreeInfo.y;
-        float u0 = colIdx / ${BILLBOARD_ATLAS_COLS.toFixed(1)} + ${(1.0 / bbAtlasW).toFixed(6)};
-        float u1 = (colIdx + 1.0) / ${BILLBOARD_ATLAS_COLS.toFixed(1)} - ${(1.0 / bbAtlasW).toFixed(6)};
-        float v1 = 1.0 - rowIdx / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} - ${(0.5 / bbAtlasH).toFixed(6)};
-        float v0 = 1.0 - (rowIdx + 1.0) / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} + ${(0.5 / bbAtlasH).toFixed(6)};
+        float u0 = colIdx / ${BILLBOARD_ATLAS_COLS.toFixed(1)} + ${(1.5 / bbAtlasW).toFixed(6)};
+        float u1 = (colIdx + 1.0) / ${BILLBOARD_ATLAS_COLS.toFixed(1)} - ${(1.5 / bbAtlasW).toFixed(6)};
+        float v1 = 1.0 - rowIdx / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} - ${(1.5 / bbAtlasH).toFixed(6)};
+        float v0 = 1.0 - (rowIdx + 1.0) / ${BILLBOARD_ATLAS_ROWS.toFixed(1)} + ${(1.5 / bbAtlasH).toFixed(6)};
         #ifdef USE_MAP
           vMapUv = vec2(mix(u0, u1, clamp(uv.x, 0.0, 1.0)), mix(v0, v1, clamp(uv.y, 0.0, 1.0)));
         #endif
@@ -422,6 +409,8 @@ function makeOuterBillboardMaterial(
         attribute vec4 aTreeInfo;
         varying vec4 vTreeInfo;
         varying float vSnowFrost;
+        varying float vAnchorDist;
+        varying float vImpEnd;
         varying vec2 vQuadUv;
         varying vec3 vOuterTreeWorldPos;
         varying vec3 vWorldRight;
@@ -444,6 +433,7 @@ function makeOuterBillboardMaterial(
           float instH = length(instanceMatrix[1].xyz);
           vec2 toCam = uCameraPos.xz - instAnchor.xz;
           float toCamLen = max(0.001, length(toCam));
+          vAnchorDist = toCamLen;
           vec2 fwd = toCam / toCamLen;
           vec2 right = vec2(fwd.y, -fwd.x);
           vec3 localBill = vec3(
@@ -455,6 +445,7 @@ function makeOuterBillboardMaterial(
           vWorldRight = vec3(right.x, 0.0, right.y);
           vRightView = normalize((viewMatrix * vec4(vWorldRight, 0.0)).xyz);
           vUpView = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+          vImpEnd = uViewEnd;
           if (uSnowEnabled > 0.5) {
             float ss = uSnowSeed * 0.0173;
             float swX = instAnchor.x + sin(instAnchor.z * 0.0016 + ss) * 130.0;
@@ -469,6 +460,8 @@ function makeOuterBillboardMaterial(
           }
         #else
           vOuterTreeWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          vAnchorDist = length(vOuterTreeWorldPos.xz - uCameraPos.xz);
+          vImpEnd = uViewEnd;
           vWorldRight = vec3(1.0, 0.0, 0.0);
           vRightView = vec3(1.0, 0.0, 0.0);
           vUpView = vec3(0.0, 1.0, 0.0);
@@ -481,12 +474,12 @@ function makeOuterBillboardMaterial(
           vec4 mvPosition = viewMatrix * vec4(vOuterTreeWorldPos, 1.0);
           ${
             isClump
-              ? `if (toCamLen < uBillboardEnd - uFadeHalf || toCamLen > uViewEnd + instW) {
+              ? `if (toCamLen < max(uBillboardEnd - 45.0, 0.0) || toCamLen > vImpEnd + instW) {
                    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
                  } else {
                    gl_Position = projectionMatrix * mvPosition;
                  }`
-              : `if (toCamLen > uBillboardEnd + uFadeHalf + instW) {
+              : `if (toCamLen > uBillboardEnd + 45.0 + instW) {
                    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
                  } else {
                    gl_Position = projectionMatrix * mvPosition;
@@ -499,18 +492,20 @@ function makeOuterBillboardMaterial(
 
     const fadeCode = isClump
       ? `
-        float camD = length(vOuterTreeWorldPos.xz - uCameraPos.xz);
-        if (camD < uBillboardEnd - uFadeHalf || camD >= uViewEnd) discard;
-        float b = bayer4ThresholdOuter(gl_FragCoord.xy);
-        float tFar = smoothstep(uBillboardEnd - uFadeHalf, uBillboardEnd + uFadeHalf, camD);
-        float tView = smoothstep(uViewEnd - 120.0, uViewEnd, camD);
+        float fadeFar = max(uFadeHalf, 45.0);
+        float camD = vAnchorDist;
+        if (camD < uBillboardEnd - fadeFar || camD >= vImpEnd) discard;
+        float b = worldDitherThresholdOuter(vOuterTreeWorldPos, 0.75);
+        float tFar = smoothstep(uBillboardEnd - fadeFar, uBillboardEnd + fadeFar, camD);
+        float tView = smoothstep(max(uBillboardEnd + 120.0, vImpEnd - max(260.0, vImpEnd * 0.14)), vImpEnd, camD);
         if (b >= tFar || b < tView) discard;
       `
       : `
-        float camD = length(vOuterTreeWorldPos.xz - uCameraPos.xz);
-        if (camD >= uBillboardEnd + uFadeHalf) discard;
-        float b = bayer4ThresholdOuter(gl_FragCoord.xy);
-        float tFar = smoothstep(uBillboardEnd - uFadeHalf, uBillboardEnd + uFadeHalf, camD);
+        float fadeFar = max(uFadeHalf, 45.0);
+        float camD = vAnchorDist;
+        if (camD >= uBillboardEnd + fadeFar) discard;
+        float b = worldDitherThresholdOuter(vOuterTreeWorldPos, 0.75);
+        float tFar = smoothstep(uBillboardEnd - fadeFar, uBillboardEnd + fadeFar, camD);
         if (b < tFar) discard;
       `;
 
@@ -527,6 +522,8 @@ function makeOuterBillboardMaterial(
         uniform float uSnowEnabled;
         varying vec4 vTreeInfo;
         varying float vSnowFrost;
+        varying float vAnchorDist;
+        varying float vImpEnd;
         varying vec2 vQuadUv;
         varying vec3 vOuterTreeWorldPos;
         varying vec3 vWorldRight;
@@ -548,7 +545,7 @@ function makeOuterBillboardMaterial(
                 : `float bbRow = vTreeInfo.y;
                    bool isDecRow = (bbRow > 0.5 && bbRow < 2.5) || (bbRow > 4.5 && bbRow < 6.5);
                    if (isDecRow) {
-                     float swapB = bayer4ThresholdOuter(gl_FragCoord.xy);
+                     float swapB = worldDitherThresholdOuter(vOuterTreeWorldPos, 1.5);
                      float leafKeep = 1.0 - smoothstep(0.18, 0.72, vSnowFrost);
                      diffuseColor *= (swapB < leafKeep) ? baseTex : snowTex;
                    } else {
@@ -570,11 +567,11 @@ function makeOuterBillboardMaterial(
         float sunSide = clamp(dot(vWorldRight, uSunDir), -1.0, 1.0) * (vQuadUv.x - 0.5) * 2.0;
         float topLit = smoothstep(0.32, 0.95, crownH);
         float baseDark = smoothstep(0.42, 0.02, crownH);
-        float sunBoost = max(0.0, sunSide) * 0.12 * (1.0 - baseDark * 0.55) * (1.0 - uNightFactor * 0.65);
-        float shadeDim = max(0.0, -sunSide) * 0.12 * (1.0 - uNightFactor * 0.55);
+        float sunBoost = max(0.0, sunSide) * 0.09 * (1.0 - baseDark * 0.55) * (1.0 - uNightFactor * 0.65);
+        float shadeDim = max(0.0, -sunSide) * 0.09 * (1.0 - uNightFactor * 0.55);
         float texLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
-        float gapShade = 1.0 - (1.0 - smoothstep(0.05, 0.17, texLum)) * 0.15;
-        float crownShade = (0.94 - baseDark * 0.16 + topLit * 0.09 + sunBoost - shadeDim) * gapShade;
+        float gapShade = 1.0 - (1.0 - smoothstep(0.05, 0.17, texLum)) * 0.12;
+        float crownShade = (0.95 - baseDark * 0.13 + topLit * 0.07 + sunBoost - shadeDim) * gapShade;
         diffuseColor.rgb *= crownShade;`,
       )
       .replace(
@@ -593,6 +590,24 @@ function makeOuterBillboardMaterial(
           outgoingLight *= mix(1.0, mix(0.82, 1.12, nRidgeRim) * (1.0 - nGap * 0.24), nightW);
         }
         #include <envmap_fragment>`,
+      )
+      .replace(
+        '#include <fog_fragment>',
+        `#ifdef USE_FOG
+          float distBlend = smoothstep(320.0, 1600.0, vAnchorDist);
+          vec3 forestTarget = vec3(0.052, 0.092, 0.060);
+          float snowTintW = (uSnowEnabled > 0.5) ? clamp(vSnowFrost, 0.0, 1.0) * 0.52 : 0.0;
+          forestTarget = mix(forestTarget, vec3(0.105, 0.140, 0.165), snowTintW);
+          float cLuma = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));
+          vec3 compressed = mix(gl_FragColor.rgb, vec3(cLuma), distBlend * 0.36);
+          gl_FragColor.rgb = mix(compressed, forestTarget, distBlend * 0.44);
+          #ifdef FOG_EXP2
+            float fogFactor = 1.0 - exp( - fogDensity * fogDensity * vFogDepth * vFogDepth );
+          #else
+            float fogFactor = smoothstep( fogNear, fogFar, vFogDepth );
+          #endif
+          gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, fogFactor );
+        #endif`,
       );
   };
   return mat;
@@ -681,6 +696,10 @@ export class OuterLandscapeRenderer {
 
   setVisible(visible: boolean): void {
     this.group.visible = visible;
+  }
+
+  getRootObject(): THREE.Object3D {
+    return this.group;
   }
 
   setLightingState(sunDir: THREE.Vector3, nightFactor: number): void {
@@ -875,7 +894,7 @@ export class OuterLandscapeRenderer {
 
   private packBillboardCells(camera: THREE.Camera, px: number, pz: number): void {
     const bbEnd = this.treeUniforms.uBillboardEnd.value;
-    const crossPad = TREE_FADE_HALF_M + 12;
+    const crossPad = Math.max(TREE_FADE_HALF_M, 48) + 12;
     const halfDiag = TREE_CELL_M * 0.72;
 
     if (this.bbCells.size === 0) {
@@ -980,46 +999,83 @@ export class OuterLandscapeRenderer {
       side: THREE.FrontSide,
       fog: true,
     });
-    mat.customProgramCacheKey = () => 'psx-outer-landscape-v2';
+    mat.customProgramCacheKey = () => 'psx-outer-landscape-v5';
     mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uCameraPos = this.treeUniforms.uCameraPos;
+      shader.uniforms.uSnowEnabled = this.treeUniforms.uSnowEnabled;
+      shader.uniforms.uShadowEnabled = this.shared.uShadowEnabled;
+      shader.uniforms.uShadowStrength = this.shared.uShadowStrength;
+      shader.uniforms.uShadowMaxRadius = this.shared.uShadowMaxRadius;
+      shader.uniforms.uShadowTint = this.shared.uShadowTint;
+      shader.uniforms.uShadowLightDir = this.shared.uShadowLightDir;
+      shader.uniforms.uShadowCamPos = this.shared.uShadowCamPos;
+      shader.uniforms.uMidShadowMap = this.shared.uMidShadowMap;
+      shader.uniforms.uMidShadowMatrix = this.shared.uMidShadowMatrix;
+      shader.uniforms.uHasMidShadow = this.shared.uHasMidShadow;
+      shader.uniforms.uMidShadowTexel = this.shared.uMidShadowTexel;
+      shader.uniforms.uFarShadowMap = this.shared.uFarShadowMap;
+      shader.uniforms.uHasFarShadow = this.shared.uHasFarShadow;
+      shader.uniforms.uFarShadowWorldSize = this.shared.uFarShadowWorldSize;
+      shader.uniforms.uFarShadowHalfSize = this.shared.uFarShadowHalfSize;
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           `#include <common>
-          varying vec3 vOuterWorldPos;`,
+          varying vec3 vOuterWorldPos;
+          varying vec3 vOuterWorldNormal;`,
         )
         .replace(
           '#include <project_vertex>',
           `#include <project_vertex>
-          vOuterWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`,
+          vOuterWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          vOuterWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`,
         );
 
       shader.fragmentShader = shader.fragmentShader
         .replace(
           '#include <common>',
           `#include <common>
-          varying vec3 vOuterWorldPos;`,
+          uniform vec3 uCameraPos;
+          uniform float uSnowEnabled;
+          varying vec3 vOuterWorldPos;
+          varying vec3 vOuterWorldNormal;
+          ${SHADOW_RECEIVER_UNIFORMS_GLSL}
+          ${SHADOW_RECEIVER_HELPERS_GLSL}`,
         )
         .replace(
           '#include <map_fragment>',
           `vec4 texSample = texture2D(map, vMapUv);
           float forestMask = texSample.a;
-          // PS1 bumpy woodland & ground patch break-up (zero extra texture samplers!)
-          float bumpA = sin(vOuterWorldPos.x * 0.022 + cos(vOuterWorldPos.z * 0.019)) * cos(vOuterWorldPos.z * 0.024);
-          float bumpB = sin(vOuterWorldPos.x * 0.068 - vOuterWorldPos.z * 0.059);
-          float macroShade = 0.88 + 0.12 * bumpA + 0.06 * bumpB;
+          float outerDist = length(vOuterWorldPos.xz - uCameraPos.xz);
+          float hiFreqKeep = 1.0 - smoothstep(250.0, 650.0, outerDist);
+          float farCanopyMix = smoothstep(320.0, 950.0, outerDist);
+          // Smooth woodland macro break-up without distant high-frequency speckle noise
+          float bumpA = sin(vOuterWorldPos.x * 0.020 + cos(vOuterWorldPos.z * 0.017)) * cos(vOuterWorldPos.z * 0.021);
+          float bumpB = sin(vOuterWorldPos.x * 0.068 - vOuterWorldPos.z * 0.059) * hiFreqKeep;
+          float macroShade = 0.90 + 0.09 * bumpA + 0.04 * bumpB;
           vec3 baseCol = texSample.rgb * macroShade;
-          // Darker, dappled canopy patches suggest dense distant forests
-          float canopyBump = smoothstep(-0.25, 0.72, bumpA * 0.65 + bumpB * 0.35);
-          baseCol *= mix(1.0, 0.68 + canopyBump * 0.34, forestMask * 0.78);
+          float canopyBump = smoothstep(-0.25, 0.72, bumpA * 0.72 + bumpB * 0.28);
+          baseCol *= mix(1.0, 0.78 + canopyBump * 0.24, forestMask * 0.65);
+          float outerSnowMask = smoothstep(0.01, 0.08, texSample.b - texSample.g) * uSnowEnabled;
+          vec3 canopyTone = mix(vec3(0.032, 0.062, 0.028), vec3(0.085, 0.115, 0.135), outerSnowMask * 0.55);
+          baseCol = mix(baseCol, canopyTone * (0.86 + 0.24 * canopyBump), forestMask * farCanopyMix * 0.40);
           diffuseColor.rgb *= baseCol;`,
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `float _oLit = evalDistantShadowLit(vOuterWorldPos, vOuterWorldNormal, 1.0);
+          if (_oLit < 0.999) {
+            float _os = clamp(uShadowStrength, 0.0, 0.62);
+            outgoingLight = mix(outgoingLight * mix(vec3(1.0), uShadowTint, _os), outgoingLight, _oLit);
+          }
+          #include <opaque_fragment>`,
         );
     };
     this.terrainMat = mat;
 
     const mesh = new THREE.Mesh(ring.geo, mat);
     mesh.castShadow = false;
-    mesh.receiveShadow = false;
+    mesh.receiveShadow = true;
     mesh.frustumCulled = false;
     mesh.renderOrder = -2;
     this.terrainMesh = mesh;

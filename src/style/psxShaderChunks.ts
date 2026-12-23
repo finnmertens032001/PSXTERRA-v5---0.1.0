@@ -31,6 +31,21 @@ export interface PsxSharedUniforms {
   uSnowEnabled: THREE.IUniform<number>;
   uSnowLineM: THREE.IUniform<number>;
   uSnowSeed: THREE.IUniform<number>;
+  // Unified 3-tier PSX shadow system (Near 0-80 m, Mid 80-300 m, Far 300 m-2 km)
+  uShadowEnabled: THREE.IUniform<number>;
+  uShadowStrength: THREE.IUniform<number>;
+  uShadowMaxRadius: THREE.IUniform<number>;
+  uShadowTint: THREE.IUniform<THREE.Color>;
+  uShadowLightDir: THREE.IUniform<THREE.Vector3>;
+  uShadowCamPos: THREE.IUniform<THREE.Vector3>;
+  uMidShadowMap: THREE.IUniform<THREE.Texture | null>;
+  uMidShadowMatrix: THREE.IUniform<THREE.Matrix4>;
+  uHasMidShadow: THREE.IUniform<number>;
+  uMidShadowTexel: THREE.IUniform<number>;
+  uFarShadowMap: THREE.IUniform<THREE.Texture | null>;
+  uHasFarShadow: THREE.IUniform<number>;
+  uFarShadowWorldSize: THREE.IUniform<number>;
+  uFarShadowHalfSize: THREE.IUniform<number>;
 }
 
 export function createPsxSharedUniforms(
@@ -75,6 +90,20 @@ export function createPsxSharedUniforms(
     uSnowEnabled: { value: 0 },
     uSnowLineM: { value: 1800 },
     uSnowSeed: { value: 0 },
+    uShadowEnabled: { value: 1 },
+    uShadowStrength: { value: 0.5 },
+    uShadowMaxRadius: { value: 1500 },
+    uShadowTint: { value: new THREE.Color(0.22, 0.27, 0.36) },
+    uShadowLightDir: { value: new THREE.Vector3(0.4, 0.7, 0.3).normalize() },
+    uShadowCamPos: { value: new THREE.Vector3(0, 0, 0) },
+    uMidShadowMap: { value: null },
+    uMidShadowMatrix: { value: new THREE.Matrix4() },
+    uHasMidShadow: { value: 0 },
+    uMidShadowTexel: { value: 1.0 },
+    uFarShadowMap: { value: null },
+    uHasFarShadow: { value: 0 },
+    uFarShadowWorldSize: { value: 1000 },
+    uFarShadowHalfSize: { value: 500 },
   };
 }
 

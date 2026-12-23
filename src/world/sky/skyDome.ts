@@ -124,7 +124,7 @@ export class SkyDome {
       depthWrite: false,
       fog: false,
     });
-    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(24000, 20, 12), this.mat);
+    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(58000, 20, 12), this.mat);
     this.mesh.renderOrder = -12;
   }
 

@@ -683,7 +683,11 @@ export function sampleForestFieldUV(
       }
     }
   }
-  const hCode = field.heightScale[ni] || 128;
+  const h00 = field.heightScale[i00] || 128;
+  const h10 = field.heightScale[i10] || 128;
+  const h01 = field.heightScale[i01] || 128;
+  const h11 = field.heightScale[i11] || 128;
+  const hCode = Math.round(lerp(lerp(h00, h10, tx), lerp(h01, h11, tx), ty)) || 128;
   const heightFactor = field.heightFactor ? bilerp(field.heightFactor) : 1.0;
   let typeWeights: ArrayLike<number> | undefined;
   if (field.typeWeights && field.typeWeights.length === n * n * FOREST_WEIGHT_COUNT) {
@@ -757,8 +761,8 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
       const hz = cellZ * 397 + gz;
       const jx = hash2D(hx, hz, seedBase + 1);
       const jz = hash2D(hx, hz, seedBase + 3);
-      const wx = minX + (gx + 0.14 + jx * 0.72) * step;
-      const wz = minZ + (gz + 0.14 + jz * 0.72) * step;
+      const wx = minX + (gx + 0.04 + jx * 0.92) * step;
+      const wz = minZ + (gz + 0.04 + jz * 0.92) * step;
 
       const sample = sampleAt(wx, wz);
       if (!sample) continue;

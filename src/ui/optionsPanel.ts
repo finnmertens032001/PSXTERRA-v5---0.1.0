@@ -45,8 +45,10 @@ const RESOLUTION_OPTIONS: ReadonlyArray<{ value: ResolutionOption; label: string
 
 const SHADOW_OPTIONS: ReadonlyArray<{ value: ShadowOption; label: string }> = [
   { value: 'off', label: 'Off' },
-  { value: 'blob', label: 'Blob' },
-  { value: 'real', label: 'Real' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'auto', label: 'Auto' },
 ];
 
 function formatHour(h: number): string {
@@ -443,11 +445,17 @@ export class OptionsPanel {
           this.draft.preset = 'custom';
           this.emitLive();
         }),
-        this.makeChoiceRow<ShadowOption>('Shadows', SHADOW_OPTIONS, g.shadows, (v) => {
+        this.makeChoiceRow<ShadowOption>('Shadow Quality', SHADOW_OPTIONS, g.shadows, (v) => {
           g.shadows = v;
           this.draft.preset = 'custom';
           this.emitLive();
         }),
+        (() => {
+          const hint = document.createElement('p');
+          hint.className = 'text-[10px] leading-snug text-[#9a927f] -mt-1.5';
+          hint.textContent = 'Low 1 km · Medium 1.5 km · High 2 km · Auto 1–2 km (sun and moon shadows).';
+          return hint;
+        })(),
         this.makeChoiceRow<ResolutionOption>('Resolution', RESOLUTION_OPTIONS, g.resolution, (v) => {
           g.resolution = v;
           this.draft.preset = 'custom';

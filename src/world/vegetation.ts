@@ -145,6 +145,7 @@ interface CachedCell {
   sedges: Float32Array;
   saplingsConifer: Float32Array;
   saplingsBroad: Float32Array;
+  saplingTrunks: Float32Array;
   mushrooms: Float32Array;
   junipers: Float32Array;
   heathers: Float32Array;
@@ -406,13 +407,54 @@ function makeFallenLogMaterial(map: THREE.Texture, u: BandUniforms): THREE.MeshL
   return mat;
 }
 
-function makeDepthMat(map: THREE.Texture): THREE.MeshDepthMaterial {
-  return new THREE.MeshDepthMaterial({
+function makeAnimatedDepthMat(
+  map: THREE.Texture,
+  u: BandUniforms,
+  swayAmp: number,
+  tag: string,
+): THREE.MeshDepthMaterial {
+  const mat = new THREE.MeshDepthMaterial({
     depthPacking: THREE.RGBADepthPacking,
     map,
     alphaTest: 0.48,
     side: THREE.DoubleSide,
   });
+  mat.customProgramCacheKey = () => `psx-veg-depth-v2-${tag}-${swayAmp.toFixed(3)}`;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = u.uWindTime;
+    shader.uniforms.uWindDir = u.uWindDir;
+    shader.uniforms.uWindStrength = u.uWindStrength;
+    shader.uniforms.uSwayAmp = { value: swayAmp };
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uWindTime;
+        uniform vec2 uWindDir;
+        uniform float uWindStrength;
+        uniform float uSwayAmp;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        ${
+          swayAmp > 0
+            ? `
+          float weight = clamp(uv.y, 0.0, 1.0);
+          float phase = 0.0;
+          #ifdef USE_INSTANCING
+            phase = instanceMatrix[3].x * 0.11 + instanceMatrix[3].z * 0.15;
+          #endif
+          float gust = sin(uWindTime * 1.9 + phase) * 0.65 + sin(uWindTime * 3.8 + phase * 1.7) * 0.35;
+          float sway = gust * weight * weight * uSwayAmp * uWindStrength;
+          transformed.x += uWindDir.x * sway;
+          transformed.z += uWindDir.y * sway;
+        `
+            : ''
+        }`,
+      );
+  };
+  return mat;
 }
 
 const _m4 = new THREE.Matrix4();
@@ -504,6 +546,10 @@ export class VegetationSystem {
   private readonly broadDepth: THREE.MeshDepthMaterial;
   private readonly birchDepth: THREE.MeshDepthMaterial;
   private readonly dwarfDepth: THREE.MeshDepthMaterial;
+  private readonly pineDepth: THREE.MeshDepthMaterial;
+  private readonly willowDepth: THREE.MeshDepthMaterial;
+  private readonly autumnDepth: THREE.MeshDepthMaterial;
+  private readonly deadTreeDepth: THREE.MeshDepthMaterial;
 
   private nearConifers!: PooledBucket;
   private nearBroads!: PooledBucket;
@@ -527,6 +573,7 @@ export class VegetationSystem {
   private nearSedges!: PooledBucket;
   private nearSaplingsConifer!: PooledBucket;
   private nearSaplingsBroad!: PooledBucket;
+  private nearSaplingTrunks!: PooledBucket;
   private nearMushrooms!: PooledBucket;
   private nearJunipers!: PooledBucket;
   private nearHeathers!: PooledBucket;
@@ -602,10 +649,14 @@ export class VegetationSystem {
     this.snowStoneMat = makeFoliageBandMaterial(foliage.snowStone, this.uniforms, 0.0, 'shrub');
     this.snowJuniperMat = makeFoliageBandMaterial(foliage.snowJuniper, this.uniforms, 0.015, 'shrub');
 
-    this.coniferDepth = makeDepthMat(foliage.conifer);
-    this.broadDepth = makeDepthMat(foliage.broadleaf);
-    this.birchDepth = makeDepthMat(foliage.birch);
-    this.dwarfDepth = makeDepthMat(foliage.dwarfPine);
+    this.coniferDepth = makeAnimatedDepthMat(foliage.conifer, this.uniforms, 0.032, 'conifer');
+    this.broadDepth = makeAnimatedDepthMat(foliage.broadleaf, this.uniforms, 0.036, 'broadleaf');
+    this.birchDepth = makeAnimatedDepthMat(foliage.birch, this.uniforms, 0.04, 'birch');
+    this.dwarfDepth = makeAnimatedDepthMat(foliage.dwarfPine, this.uniforms, 0.025, 'dwarf');
+    this.pineDepth = makeAnimatedDepthMat(foliage.pine, this.uniforms, 0.028, 'pine');
+    this.willowDepth = makeAnimatedDepthMat(foliage.willow, this.uniforms, 0.055, 'willow');
+    this.autumnDepth = makeAnimatedDepthMat(foliage.autumnBroadleaf, this.uniforms, 0.036, 'autumn');
+    this.deadTreeDepth = makeAnimatedDepthMat(foliage.deadTree, this.uniforms, 0.008, 'dead');
 
     this.allocatePools();
 
@@ -660,6 +711,7 @@ export class VegetationSystem {
     this.disposeBucket(this.nearSedges);
     this.disposeBucket(this.nearSaplingsConifer);
     this.disposeBucket(this.nearSaplingsBroad);
+    this.disposeBucket(this.nearSaplingTrunks);
     this.disposeBucket(this.nearMushrooms);
     this.disposeBucket(this.nearJunipers);
     this.disposeBucket(this.nearHeathers);
@@ -679,10 +731,10 @@ export class VegetationSystem {
     this.nearBroads = this.makeBucket(this.cardGeo, this.broadMat, nearCap, this.broadDepth, true);
     this.nearBirches = this.makeBucket(this.cardGeo, this.birchMat, Math.ceil(nearCap * 0.65), this.birchDepth, true);
     this.nearDwarves = this.makeBucket(this.cardGeo, this.dwarfMat, Math.ceil(nearCap * 0.55), this.dwarfDepth, true);
-    this.nearPines = this.makeBucket(this.cardGeo, this.pineMat, Math.ceil(nearCap * 0.45), this.coniferDepth, true);
-    this.nearWillows = this.makeBucket(this.cardGeo, this.willowMat, Math.ceil(nearCap * 0.25), this.broadDepth, true);
-    this.nearAutumns = this.makeBucket(this.cardGeo, this.autumnMat, Math.ceil(nearCap * 0.45), this.broadDepth, true);
-    this.nearDeadTrees = this.makeBucket(this.cardGeo, this.deadTreeMat, Math.ceil(nearCap * 0.22));
+    this.nearPines = this.makeBucket(this.cardGeo, this.pineMat, Math.ceil(nearCap * 0.45), this.pineDepth, true);
+    this.nearWillows = this.makeBucket(this.cardGeo, this.willowMat, Math.ceil(nearCap * 0.25), this.willowDepth, true);
+    this.nearAutumns = this.makeBucket(this.cardGeo, this.autumnMat, Math.ceil(nearCap * 0.45), this.autumnDepth, true);
+    this.nearDeadTrees = this.makeBucket(this.cardGeo, this.deadTreeMat, Math.ceil(nearCap * 0.22), this.deadTreeDepth, true);
     this.nearTrunks = this.makeBucket(this.trunkGeo, this.trunkMat, nearCap, undefined, true);
     this.nearFallenLogs = this.makeBucket(this.trunkGeo, this.fallenLogMat, Math.ceil(nearCap * 0.16));
     this.nearBushes = this.makeBucket(this.cardGeo, this.bushMat, Math.ceil(nearCap * 0.55));
@@ -697,6 +749,7 @@ export class VegetationSystem {
     this.nearSedges = this.makeBucket(this.cardGeo, this.sedgeMat, Math.ceil(nearCap * 0.30));
     this.nearSaplingsConifer = this.makeBucket(this.cardGeo, this.saplingConiferMat, Math.ceil(nearCap * 0.22));
     this.nearSaplingsBroad = this.makeBucket(this.cardGeo, this.saplingBroadMat, Math.ceil(nearCap * 0.22));
+    this.nearSaplingTrunks = this.makeBucket(this.trunkGeo, this.trunkMat, Math.ceil(nearCap * 0.44));
     this.nearMushrooms = this.makeBucket(this.cardGeo, this.mushroomMat, Math.ceil(nearCap * 0.30));
     this.nearJunipers = this.makeBucket(this.cardGeo, this.juniperMat, Math.ceil(nearCap * 0.40));
     this.nearHeathers = this.makeBucket(this.cardGeo, this.heatherMat, Math.ceil(nearCap * 0.45));
@@ -757,6 +810,7 @@ export class VegetationSystem {
     this.nearPines.mesh.castShadow = cast;
     this.nearWillows.mesh.castShadow = cast;
     this.nearAutumns.mesh.castShadow = cast;
+    this.nearDeadTrees.mesh.castShadow = cast;
     this.nearTrunks.mesh.castShadow = cast;
   }
 
@@ -958,6 +1012,7 @@ export class VegetationSystem {
         sedges: empty,
         saplingsConifer: empty,
         saplingsBroad: empty,
+        saplingTrunks: empty,
         mushrooms: empty,
         junipers: empty,
         heathers: empty,
@@ -1035,6 +1090,7 @@ export class VegetationSystem {
     const sedges: number[] = [];
     const saplingsConifer: number[] = [];
     const saplingsBroad: number[] = [];
+    const saplingTrunks: number[] = [];
     const mushrooms: number[] = [];
     const junipers: number[] = [];
     const heathers: number[] = [];
@@ -1138,7 +1194,25 @@ export class VegetationSystem {
             inst.species === SPECIES_CONIFER ||
             inst.species === SPECIES_PINE ||
             inst.species === SPECIES_DWARF_PINE;
+          const crownBaseFrac = isConif ? 0.14 : 0.30;
+          const crownH = inst.heightM * (1 - crownBaseFrac);
+          _pos.set(inst.wx, h - 0.18 + inst.heightM * crownBaseFrac, inst.wz);
+          _euler.set(0, inst.yaw, 0);
+          _quat.setFromEuler(_euler);
+          _scale.set(inst.widthM, crownH, inst.widthM);
+          _m4.compose(_pos, _quat, _scale);
           target = isConif ? saplingsConifer : saplingsBroad;
+          for (let k = 0; k < 16; k++) target.push(_m4.elements[k]);
+
+          // Emit a real grounded 4-sided wooden trunk connecting every sapling crown to the ground
+          const sapTrunkR = clamp(inst.heightM * 0.032, 0.07, 0.15);
+          const sapTrunkH = inst.heightM * (isConif ? 0.68 : 0.62);
+          _pos.set(inst.wx, h - 0.24, inst.wz);
+          _scale.set(sapTrunkR, sapTrunkH, sapTrunkR);
+          _m4.compose(_pos, _quat, _scale);
+          for (let k = 0; k < 16; k++) saplingTrunks.push(_m4.elements[k]);
+          undergrowthCount++;
+          continue;
         } else {
           target = bushes;
         }
@@ -1237,6 +1311,7 @@ export class VegetationSystem {
       sedges: new Float32Array(sedges),
       saplingsConifer: new Float32Array(saplingsConifer),
       saplingsBroad: new Float32Array(saplingsBroad),
+      saplingTrunks: new Float32Array(saplingTrunks),
       mushrooms: new Float32Array(mushrooms),
       junipers: new Float32Array(junipers),
       heathers: new Float32Array(heathers),
@@ -1365,6 +1440,7 @@ export class VegetationSystem {
     this.resetBucket(this.nearSedges);
     this.resetBucket(this.nearSaplingsConifer);
     this.resetBucket(this.nearSaplingsBroad);
+    this.resetBucket(this.nearSaplingTrunks);
     this.resetBucket(this.nearMushrooms);
     this.resetBucket(this.nearJunipers);
     this.resetBucket(this.nearHeathers);
@@ -1437,6 +1513,7 @@ export class VegetationSystem {
       undergrowthUsed += this.appendBucket(this.nearSedges, c.sedges);
       undergrowthUsed += this.appendBucket(this.nearSaplingsConifer, c.saplingsConifer);
       undergrowthUsed += this.appendBucket(this.nearSaplingsBroad, c.saplingsBroad);
+      this.appendBucket(this.nearSaplingTrunks, c.saplingTrunks);
       undergrowthUsed += this.appendBucket(this.nearMushrooms, c.mushrooms);
       undergrowthUsed += this.appendBucket(this.nearJunipers, c.junipers);
       undergrowthUsed += this.appendBucket(this.nearHeathers, c.heathers);
@@ -1473,6 +1550,7 @@ export class VegetationSystem {
     this.finalizeBucket(this.nearSedges);
     this.finalizeBucket(this.nearSaplingsConifer);
     this.finalizeBucket(this.nearSaplingsBroad);
+    this.finalizeBucket(this.nearSaplingTrunks);
     this.finalizeBucket(this.nearMushrooms);
     this.finalizeBucket(this.nearJunipers);
     this.finalizeBucket(this.nearHeathers);
@@ -1632,6 +1710,7 @@ export class VegetationSystem {
     this.disposeBucket(this.nearSedges);
     this.disposeBucket(this.nearSaplingsConifer);
     this.disposeBucket(this.nearSaplingsBroad);
+    this.disposeBucket(this.nearSaplingTrunks);
     this.disposeBucket(this.nearMushrooms);
     this.disposeBucket(this.nearJunipers);
     this.disposeBucket(this.nearHeathers);

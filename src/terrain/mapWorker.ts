@@ -464,7 +464,7 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
         lat: area.params.lat,
         lon: area.params.lon,
         treeLineM,
-        outSize: 128,
+        outSize: 256,
         sunnyGlades,
       });
       preview.ecology = cloneEcology(sharedEcology);

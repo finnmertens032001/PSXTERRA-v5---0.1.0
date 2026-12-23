@@ -138,15 +138,31 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
     const szN = Math.max(0, sz - slopeStepCells);
     const szS = Math.min(gs - 1, sz + slopeStepCells);
     const dyFineM = Math.max(1, (szS - szN) * data.spacingM);
-    const ez = Math.min(es - 1, Math.round((z / (n - 1)) * (es - 1)));
+    const efz = (z / Math.max(1, n - 1)) * (es - 1);
+    const ez0 = Math.min(es - 1, Math.floor(efz));
+    const ez1 = Math.min(es - 1, ez0 + 1);
+    const etz = efz - ez0;
+    const ez = Math.min(es - 1, Math.round(efz));
 
     for (let x = 0; x < n; x++) {
       const wx = -data.halfM + ((x + 0.5) / n) * data.sizeM;
       const idx = z * n + x;
       const sx = Math.min(gs - 1, Math.round((x / (n - 1)) * (gs - 1)));
       const sIdx = sz * gs + sx;
-      const ex = Math.min(es - 1, Math.round((x / (n - 1)) * (es - 1)));
+      const efx = (x / Math.max(1, n - 1)) * (es - 1);
+      const ex0 = Math.min(es - 1, Math.floor(efx));
+      const ex1 = Math.min(es - 1, ex0 + 1);
+      const etx = efx - ex0;
+      const ex = Math.min(es - 1, Math.round(efx));
       const eIdx = ez * es + ex;
+      const e00 = ez0 * es + ex0;
+      const e10 = ez0 * es + ex1;
+      const e01 = ez1 * es + ex0;
+      const e11 = ez1 * es + ex1;
+      const ecoBilerp = (arr: Uint8Array) =>
+        ((arr[e00] * (1 - etx) + arr[e10] * etx) * (1 - etz) +
+          (arr[e01] * (1 - etx) + arr[e11] * etx) * etz) /
+        255;
 
       const wSurf = data.activeWaterSurface[sIdx];
       const elev = sampleHeightfieldWorld(data.heights, gs, data.sizeM, wx, wz);
@@ -166,17 +182,22 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
 
       const b = eco.warpedBiomeMask[eIdx];
       const fType = eco.forestTypes[eIdx];
-      const ecoEdge = eco.edgeFactor[eIdx] / 255;
-      const ecoHeight = eco.heightFactor[eIdx] / 255;
-      const ecoShrub = eco.shrubFactor[eIdx] / 255;
+      const ecoEdge = ecoBilerp(eco.edgeFactor);
+      const ecoHeight = ecoBilerp(eco.heightFactor);
+      const ecoShrub = ecoBilerp(eco.shrubFactor);
       const bank = data.bankMask[sIdx] as BankCode;
       const bw = data.bankWeight[sIdx];
 
-      // Always copy shared 6-channel weights so tree baking & undergrowth mix identically
+      // Bilinearly interpolate shared 6-channel weights so tree species mix smoothly with zero grid jumps
       const dstWOff = idx * FOREST_WEIGHT_COUNT;
-      const srcWOff = eIdx * FOREST_WEIGHT_COUNT;
+      const w00 = e00 * FOREST_WEIGHT_COUNT;
+      const w10 = e10 * FOREST_WEIGHT_COUNT;
+      const w01 = e01 * FOREST_WEIGHT_COUNT;
+      const w11 = e11 * FOREST_WEIGHT_COUNT;
       for (let k = 0; k < FOREST_WEIGHT_COUNT; k++) {
-        typeWeights[dstWOff + k] = eco.typeWeights[srcWOff + k];
+        const v0 = eco.typeWeights[w00 + k] * (1 - etx) + eco.typeWeights[w10 + k] * etx;
+        const v1 = eco.typeWeights[w01 + k] * (1 - etx) + eco.typeWeights[w11 + k] * etx;
+        typeWeights[dstWOff + k] = Math.round(clamp(v0 * (1 - etz) + v1 * etz, 0, 255));
       }
 
       // Wavy local treeline & alpine zones (low mountains below treeline stay completely untouched)
@@ -251,7 +272,10 @@ export function buildForestFieldFromBiomeMaskPure(data: BiomeForestInput): Fores
         shrubDensity[idx] = Math.round(clamp(0.58 + kz.subalpine * 0.32, 0.48, 0.92) * 255);
         sum += d;
       } else if (b === BIOME_FOREST || ecoEdge >= 0.01) {
-        const coreVar = b === BIOME_FOREST ? clamp(0.72 + standNoise * 0.26 + (detail - 0.5) * 0.14, 0.52, 0.98) : 1.0;
+        const edgeCoreT = clamp((ecoEdge - 0.08) / 0.38, 0, 1);
+        const edgeCoreBlend = edgeCoreT * edgeCoreT * (3 - 2 * edgeCoreT);
+        const rawCoreVar = clamp(0.72 + standNoise * 0.26 + (detail - 0.5) * 0.14, 0.52, 0.98);
+        const coreVar = 1.0 + (rawCoreVar - 1.0) * edgeCoreBlend;
         const zoneDensityMult = fType === FOREST_TYPE_ALPINE ? 1.0 : kz.tallTreeDensityScale;
         const d = clamp(ecoEdge * coreVar * slopeEase * zoneDensityMult, 0, 0.98);
         density[idx] = Math.round(d * 255);

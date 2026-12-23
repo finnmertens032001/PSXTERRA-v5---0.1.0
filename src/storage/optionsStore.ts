@@ -3,9 +3,11 @@
  * Picture, Forest, Graphics, PS1 filter, and Controls, plus Low/Medium/High presets.
  */
 
+import type { ShadowQualityOption } from '../world/shadowSystem';
+
 export type OptionsPreset = 'low' | 'medium' | 'high';
 export type OptionsPresetState = OptionsPreset | 'custom';
-export type ShadowOption = 'off' | 'blob' | 'real';
+export type ShadowOption = ShadowQualityOption;
 export type ResolutionOption = '400x225' | '560x315' | '640x360' | '960x540' | 'native';
 
 export interface PictureOptions {
@@ -89,7 +91,7 @@ export const PRESET_OPTIONS: Record<OptionsPreset, Pick<GameOptions, 'forest' | 
     forest: { quality: 'low', ...FOREST_PRESETS.low },
     graphics: {
       viewDistanceM: 3600,
-      shadows: 'off',
+      shadows: 'low',
       resolution: '400x225',
       showFps: false,
       outsideLandscape: true,
@@ -99,7 +101,7 @@ export const PRESET_OPTIONS: Record<OptionsPreset, Pick<GameOptions, 'forest' | 
     forest: { quality: 'medium', ...FOREST_PRESETS.medium },
     graphics: {
       viewDistanceM: 6600,
-      shadows: 'blob',
+      shadows: 'medium',
       resolution: '640x360',
       showFps: false,
       outsideLandscape: true,
@@ -109,7 +111,7 @@ export const PRESET_OPTIONS: Record<OptionsPreset, Pick<GameOptions, 'forest' | 
     forest: { quality: 'high', ...FOREST_PRESETS.high },
     graphics: {
       viewDistanceM: 8000,
-      shadows: 'real',
+      shadows: 'high',
       resolution: '960x540',
       showFps: false,
       outsideLandscape: true,
@@ -135,7 +137,7 @@ export function createDefaultOptions(): GameOptions {
     },
     graphics: {
       viewDistanceM: 6600,
-      shadows: 'blob',
+      shadows: 'medium',
       resolution: '640x360',
       showFps: false,
       outsideLandscape: true,
@@ -202,8 +204,14 @@ function isPresetState(v: unknown): v is OptionsPresetState {
   return v === 'low' || v === 'medium' || v === 'high' || v === 'custom';
 }
 
-function isShadow(v: unknown): v is ShadowOption {
-  return v === 'off' || v === 'blob' || v === 'real';
+function normalizeShadowOption(v: unknown, fallback: ShadowOption): ShadowOption {
+  if (v === 'off' || v === 'low' || v === 'medium' || v === 'high' || v === 'auto') {
+    return v;
+  }
+  // Migrate legacy saved shadow settings to real multi-tier shadow quality presets
+  if (v === 'blob') return 'medium';
+  if (v === 'real') return 'high';
+  return fallback;
 }
 
 function isResolution(v: unknown): v is ResolutionOption {
@@ -266,7 +274,7 @@ function parseStoredOptions(raw: string, def: GameOptions, migrateV2Defaults: bo
     },
     graphics: {
       viewDistanceM: clampNum(viewDist, 800, MAX_VIEW_DISTANCE_M, def.graphics.viewDistanceM),
-      shadows: isShadow(gr?.shadows) ? gr.shadows : def.graphics.shadows,
+      shadows: normalizeShadowOption(gr?.shadows, def.graphics.shadows),
       resolution: isResolution(gr?.resolution) ? gr.resolution : def.graphics.resolution,
       showFps: typeof gr?.showFps === 'boolean' ? gr.showFps : def.graphics.showFps,
       outsideLandscape: typeof gr?.outsideLandscape === 'boolean' ? gr.outsideLandscape : def.graphics.outsideLandscape,

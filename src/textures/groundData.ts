@@ -50,48 +50,46 @@ function sampleSnowPixel(
   let g = 164 + (207 - 164) * shadeT;
   let b = 186 + (212 - 186) * shadeT;
 
-  // Pale grey grain speckles
+  // Soft pale grey grain speckles (gentle contrast so far snow stays smooth)
   if (fine > 0.90) {
     const sp = (fine - 0.90) / 0.10;
-    r -= sp * 14;
-    g -= sp * 12;
-    b -= sp * 10;
+    r -= sp * 9;
+    g -= sp * 8;
+    b -= sp * 6;
   } else if (fine < 0.08) {
     // Faint blue shadow pixel flecks
-    r -= 12;
-    g -= 6;
-    b += 4;
+    r -= 8;
+    g -= 4;
+    b += 3;
   }
 
-  // Sparse subtle glint pixels (never pure white 255)
+  // Sparse subtle glint pixels (never harsh pure white)
   const glint = hash2D((wx | 0), (wy | 0), 211);
-  if (glint > 0.992 && shadeT > 0.45) {
-    r = 212;
-    g = 214;
-    b = 218;
+  if (glint > 0.994 && shadeT > 0.50) {
+    r = 206;
+    g = 210;
+    b = 214;
   }
 
-  // Tiny scattered dark pebbles & dry grass tips peeking slightly through snowpack
+  // Tiny scattered muted grey-blue pebbles & pale dry tips (no sharp black dots at distance)
   const cellP = hash2D((wx | 0) >> 1, (wy | 0) >> 1, 227);
-  if (cellP > 0.994 && med < 0.52) {
+  if (cellP > 0.995 && med < 0.50) {
     if ((wx & 1) === 0 && (wy & 1) === 0) {
-      // Exposed muted dark pebble
-      r = 92;
-      g = 94;
-      b = 96;
+      r = 128;
+      g = 136;
+      b = 146;
     } else if ((wx & 1) === 1 && (wy & 1) === 0) {
-      // Dry golden-brown grass tip
-      r = 122;
-      g = 114;
-      b = 76;
+      r = 138;
+      g = 134;
+      b = 108;
     }
   }
 
   // Strictly cap well below pure white (255)
   return [
-    Math.max(70, Math.min(212, Math.round(r))),
-    Math.max(82, Math.min(214, Math.round(g))),
-    Math.max(96, Math.min(218, Math.round(b))),
+    Math.max(85, Math.min(208, Math.round(r))),
+    Math.max(96, Math.min(212, Math.round(g))),
+    Math.max(110, Math.min(216, Math.round(b))),
   ];
 }
 

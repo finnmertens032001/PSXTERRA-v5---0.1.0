@@ -54,7 +54,7 @@ export class StarField {
       const theta = u * Math.PI * 2;
       const y = 0.06 + Math.pow(v, 0.72) * 0.94;
       const r = Math.sqrt(Math.max(0, 1 - y * y));
-      const rad = 9100;
+      const rad = 48000;
       pos[i * 3] = Math.cos(theta) * r * rad;
       pos[i * 3 + 1] = y * rad;
       pos[i * 3 + 2] = Math.sin(theta) * r * rad;
@@ -104,7 +104,7 @@ export class StarField {
       const rx = (x0 / len) * 0.84 - (z0 / len) * 0.54;
       const ry = Math.max(0.04, (y0 / len));
       const rz = (x0 / len) * 0.54 + (z0 / len) * 0.84;
-      const rad = 9050;
+      const rad = 47500;
       mPos[i * 3] = rx * rad;
       mPos[i * 3 + 1] = ry * rad;
       mPos[i * 3 + 2] = rz * rad;

@@ -148,6 +148,10 @@ export class BlobShadowSystem {
     return count;
   }
 
+  getRootObject(): THREE.Object3D {
+    return this.mesh;
+  }
+
   dispose(): void {
     this.mesh.parent?.remove(this.mesh);
     this.mesh.geometry.dispose();

@@ -131,6 +131,10 @@ export class BirdFlock {
     this.mesh.instanceMatrix.needsUpdate = true;
   }
 
+  getRootObject(): THREE.Object3D {
+    return this.mesh;
+  }
+
   dispose(): void {
     this.mesh.parent?.remove(this.mesh);
     this.mesh.geometry.dispose();

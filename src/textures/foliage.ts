@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { hash1D } from '../core/noise';
 import { TREE_FOLIAGE_PALETTE } from '../style/palettes';
 import { ditherBufferToPalette } from '../style/dither';
-import { makeCanvas, makeNearestTexture } from './texUtils';
+import { makeCanvas, makeMipmappedTextureFromCanvas, makeMipmappedTextureFromRgba, makeNearestTexture } from './texUtils';
 import { speciesCrownBaseFrac } from '../terrain/bakedTrees';
 import {
   SPECIES_AUTUMN_BROADLEAF,
@@ -35,23 +35,23 @@ export const IMPOSTOR_CELL_W = 128;
 export const IMPOSTOR_CELL_H = 80;
 
 export interface FoliageTextureSet {
-  conifer: THREE.CanvasTexture;
-  broadleaf: THREE.CanvasTexture;
-  birch: THREE.CanvasTexture;
-  dwarfPine: THREE.CanvasTexture;
-  pine: THREE.CanvasTexture;
-  willow: THREE.CanvasTexture;
-  autumnBroadleaf: THREE.CanvasTexture;
-  deadTree: THREE.CanvasTexture;
+  conifer: THREE.Texture;
+  broadleaf: THREE.Texture;
+  birch: THREE.Texture;
+  dwarfPine: THREE.Texture;
+  pine: THREE.Texture;
+  willow: THREE.Texture;
+  autumnBroadleaf: THREE.Texture;
+  deadTree: THREE.Texture;
   // Snowy / frosted near variants (1:1 matched to billboardAtlas rows 8..15)
-  coniferSnow: THREE.CanvasTexture;
-  broadleafBare: THREE.CanvasTexture;
-  birchBare: THREE.CanvasTexture;
-  dwarfPineSnow: THREE.CanvasTexture;
-  pineSnow: THREE.CanvasTexture;
-  willowBare: THREE.CanvasTexture;
-  autumnBare: THREE.CanvasTexture;
-  deadTreeSnow: THREE.CanvasTexture;
+  coniferSnow: THREE.Texture;
+  broadleafBare: THREE.Texture;
+  birchBare: THREE.Texture;
+  dwarfPineSnow: THREE.Texture;
+  pineSnow: THREE.Texture;
+  willowBare: THREE.Texture;
+  autumnBare: THREE.Texture;
+  deadTreeSnow: THREE.Texture;
   bush: THREE.CanvasTexture;
   fern: THREE.CanvasTexture;
   grassTuft: THREE.CanvasTexture;
@@ -75,11 +75,11 @@ export interface FoliageTextureSet {
   hardyWhiteFlower: THREE.CanvasTexture;
   snowStone: THREE.CanvasTexture;
   snowJuniper: THREE.CanvasTexture;
-  coniferClump: THREE.CanvasTexture;
-  broadleafClump: THREE.CanvasTexture;
-  mixedClump: THREE.CanvasTexture;
-  billboardAtlas: THREE.CanvasTexture;
-  impostorAtlas: THREE.CanvasTexture;
+  coniferClump: THREE.Texture;
+  broadleafClump: THREE.Texture;
+  mixedClump: THREE.Texture;
+  billboardAtlas: THREE.Texture;
+  impostorAtlas: THREE.Texture;
   dispose: () => void;
 }
 
@@ -91,7 +91,91 @@ function pickFoliageColor(roll: number): string {
   return 'rgb(36,36,12)';
 }
 
-function downscaleAlphaCut(hi: HTMLCanvasElement, outW: number, outH: number): THREE.CanvasTexture {
+/**
+ * Removes disconnected opaque pixel islands (alpha >= 128) via 8-neighbor BFS.
+ * Always keeps the largest connected silhouette; when keepBottomAnchored is true
+ * (grass tufts, flowers, reeds, mushrooms), also preserves separate stems touching
+ * the bottom 22% of the texture so multi-blade ground flora stays intact.
+ */
+export function removeDetachedAlphaIslands(
+  data: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  keepBottomAnchored = false,
+): number {
+  const total = width * height;
+  if (total === 0) return 0;
+  const labels = new Int32Array(total);
+  const queue = new Int32Array(total);
+  const compSizes: number[] = [0];
+  const compAnchored: boolean[] = [false];
+  const bottomY = Math.floor(height * 0.78);
+  let nextLabel = 1;
+  let largestLabel = 0;
+  let largestSize = 0;
+
+  for (let start = 0; start < total; start++) {
+    if (labels[start] !== 0 || data[start * 4 + 3] < 128) continue;
+    const label = nextLabel++;
+    let head = 0;
+    let tail = 0;
+    let anchored = false;
+    labels[start] = label;
+    queue[tail++] = start;
+
+    while (head < tail) {
+      const idx = queue[head++];
+      const x = idx % width;
+      const y = (idx / width) | 0;
+      if (keepBottomAnchored && y >= bottomY) anchored = true;
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        const row = ny * width;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = x + dx;
+          if (nx < 0 || nx >= width) continue;
+          const ni = row + nx;
+          if (labels[ni] === 0 && data[ni * 4 + 3] >= 128) {
+            labels[ni] = label;
+            queue[tail++] = ni;
+          }
+        }
+      }
+    }
+
+    compSizes.push(tail);
+    compAnchored.push(anchored);
+    if (tail > largestSize) {
+      largestSize = tail;
+      largestLabel = label;
+    }
+  }
+
+  if (nextLabel <= 2) return 0;
+  let removed = 0;
+  for (let i = 0; i < total; i++) {
+    const lbl = labels[i];
+    if (lbl === 0 || lbl === largestLabel) continue;
+    if (keepBottomAnchored && compAnchored[lbl]) continue;
+    const o = i * 4;
+    data[o] = 0;
+    data[o + 1] = 0;
+    data[o + 2] = 0;
+    data[o + 3] = 0;
+    removed++;
+  }
+  return removed;
+}
+
+function downscaleAlphaCut(
+  hi: HTMLCanvasElement,
+  outW: number,
+  outH: number,
+  keepBottomAnchored = true,
+): THREE.CanvasTexture {
   const { canvas, ctx } = makeCanvas(outW, outH);
   const src = hi.getContext('2d')!.getImageData(0, 0, hi.width, hi.height).data;
   const out = ctx.createImageData(outW, outH);
@@ -112,6 +196,7 @@ function downscaleAlphaCut(hi: HTMLCanvasElement, outW: number, outH: number): T
     }
   }
   ditherBufferToPalette(dst, outW, outH, TREE_FOLIAGE_PALETTE, 0.35, 28);
+  removeDetachedAlphaIslands(dst, outW, outH, keepBottomAnchored);
   ctx.putImageData(out, 0, 0);
   return makeNearestTexture(canvas, false, true);
 }
@@ -124,6 +209,16 @@ function buildConiferTexture(): THREE.CanvasTexture {
   const h = hi.height;
   const cx = w * 0.5;
   const tiers = 14;
+
+  // Dark inner bark stem tying every needle tier into a single cohesive silhouette
+  ctx.fillStyle = 'rgb(54,40,26)';
+  ctx.beginPath();
+  ctx.moveTo(cx - 18, h * 0.99);
+  ctx.lineTo(cx - 5, h * 0.12);
+  ctx.lineTo(cx + 5, h * 0.12);
+  ctx.lineTo(cx + 18, h * 0.99);
+  ctx.closePath();
+  ctx.fill();
 
   for (let t = 0; t < tiers; t++) {
     const frac = t / (tiers - 1);
@@ -166,7 +261,7 @@ function buildConiferTexture(): THREE.CanvasTexture {
       }
     }
   }
-  return downscaleAlphaCut(hi, outW, outH);
+  return downscaleAlphaCut(hi, outW, outH, false);
 }
 
 function buildLeafCrown(size: number, seed: number, slender: boolean): THREE.CanvasTexture {
@@ -174,15 +269,51 @@ function buildLeafCrown(size: number, seed: number, slender: boolean): THREE.Can
   const w = hi.width;
   const h = hi.height;
   const cx = w * 0.5;
-  const cy = h * 0.46;
+  const cy = h * 0.45;
   const clusters = slender ? 28 : 34;
+
+  // Inner woody stem & branching limbs anchor all leaf clusters into one connected tree crown
+  const barkCol = slender ? 'rgb(142,136,120)' : 'rgb(64,46,30)';
+  const limbCol = slender ? 'rgb(112,106,92)' : 'rgb(54,38,24)';
+  ctx.fillStyle = barkCol;
+  ctx.beginPath();
+  ctx.moveTo(cx - 20, h * 0.99);
+  ctx.lineTo(cx - 8, h * 0.36);
+  ctx.lineTo(cx + 8, h * 0.36);
+  ctx.lineTo(cx + 20, h * 0.99);
+  ctx.closePath();
+  ctx.fill();
+
+  const limbAngles = [-1.05, -0.58, -0.18, 0.22, 0.62, 1.08];
+  ctx.strokeStyle = limbCol;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < limbAngles.length; i++) {
+    const la = limbAngles[i];
+    const startY = h * (0.76 - (i % 3) * 0.14);
+    const len = w * (slender ? 0.22 : 0.29) * (0.82 + hash1D(i * 19, seed + 91) * 0.28);
+    const endX = cx + Math.sin(la) * len;
+    const endY = startY - Math.cos(la * 0.65) * len * 0.85;
+    ctx.lineWidth = slender ? 9 : 13;
+    ctx.beginPath();
+    ctx.moveTo(cx, startY);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+  }
 
   for (let i = 0; i < clusters; i++) {
     const a = hash1D(i * 23, seed) * Math.PI * 2;
-    const rad = Math.sqrt(hash1D(i * 41, seed + 7)) * w * (slender ? 0.28 : 0.34);
+    const rad = Math.pow(hash1D(i * 41, seed + 7), 0.62) * w * (slender ? 0.26 : 0.32);
     const lx = cx + Math.cos(a) * rad;
-    const ly = cy + Math.sin(a) * rad * (slender ? 1.2 : 0.92);
-    const baseR = w * (0.08 + hash1D(i * 59, seed + 19) * 0.06);
+    const ly = cy + Math.sin(a) * rad * (slender ? 1.15 : 0.90);
+    const baseR = w * (0.085 + hash1D(i * 59, seed + 19) * 0.06);
+
+    // Connect each outer cluster back toward the central crown stem
+    ctx.strokeStyle = limbCol;
+    ctx.lineWidth = slender ? 5 : 7;
+    ctx.beginPath();
+    ctx.moveTo(cx, Math.min(h * 0.80, ly + baseR * 0.75));
+    ctx.lineTo(lx, ly);
+    ctx.stroke();
 
     for (let k = 0; k < 14; k++) {
       const ka = hash1D(i * 101 + k * 7, seed + 31) * Math.PI * 2;
@@ -198,7 +329,7 @@ function buildLeafCrown(size: number, seed: number, slender: boolean): THREE.Can
       ctx.fill();
     }
   }
-  return downscaleAlphaCut(hi, size, size);
+  return downscaleAlphaCut(hi, size, size, false);
 }
 
 function buildBushTexture(): THREE.CanvasTexture {
@@ -355,28 +486,26 @@ function drawSpruceSilhouette(
   snowy = false,
 ): void {
   const hSpan = botY - topY;
-  // Thin shaded inner trunk spine
-  ctx.fillStyle = snowy ? 'rgb(52,44,36)' : 'rgb(44,34,22)';
-  ctx.fillRect(cx - Math.max(1.5, halfW * 0.08), topY + hSpan * 0.25, Math.max(3, halfW * 0.16), hSpan * 0.75);
+  // Omit thin trunk pixels in distant impostors so silhouettes never break into vertical noise lines.
 
-  const tiers = 12;
+  const tiers = 11;
   for (let t = 0; t < tiers; t++) {
     const frac = t / (tiers - 1);
     const y = topY + hSpan * frac;
-    const span = halfW * (0.14 + Math.pow(frac, 0.82) * 0.86);
-    const vertBoost = (1 - frac) * 0.14 - frac * 0.20;
+    const span = halfW * (0.18 + Math.pow(frac, 0.80) * 0.82);
+    const vertBoost = (1 - frac) * 0.14 - frac * 0.18;
     const darkCol = snowy
-      ? 'rgb(30,44,36)'
-      : pickFoliageColor(Math.max(0, Math.min(1, 0.12 + darkBias + vertBoost)));
+      ? 'rgb(48,64,58)'
+      : pickFoliageColor(Math.max(0, Math.min(1, 0.18 + darkBias + vertBoost)));
     const leftX = Math.max(minX, cx - span * 0.82);
     const rightX = Math.min(maxX, cx + span * 0.82);
 
-    // Recessed dark bough core
+    // Full cohesive bough core (softens high-contrast holes at distance)
     ctx.fillStyle = darkCol;
     ctx.beginPath();
-    ctx.moveTo(cx, y - hSpan * 0.10);
-    ctx.lineTo(leftX, y + hSpan * 0.05);
-    ctx.lineTo(rightX, y + hSpan * 0.05);
+    ctx.moveTo(cx, y - hSpan * 0.11);
+    ctx.lineTo(leftX, y + hSpan * 0.06);
+    ctx.lineTo(rightX, y + hSpan * 0.06);
     ctx.closePath();
     ctx.fill();
 
@@ -386,28 +515,28 @@ function drawSpruceSilhouette(
       const bf = boughs === 1 ? 0 : (b / (boughs - 1)) * 2 - 1;
       const r1 = hash1D(seed + t * 47 + b * 17, 2111);
       const r2 = hash1D(seed + t * 61 + b * 29, 2129);
-      const bRx = Math.max(2.2, span * (0.18 + r2 * 0.12));
-      const bRy = Math.max(1.8, hSpan * (0.032 + r1 * 0.02));
-      const bx = Math.max(minX + bRx, Math.min(maxX - bRx, cx + bf * span * (0.35 + r1 * 0.65)));
-      const by = y + Math.abs(bf) * hSpan * 0.04 + (r2 - 0.5) * hSpan * 0.025;
-      const shade = r1 * 0.65 + 0.18 + darkBias + vertBoost;
+      const bRx = Math.max(3.0, span * (0.20 + r2 * 0.12));
+      const bRy = Math.max(2.4, hSpan * (0.040 + r1 * 0.022));
+      const bx = Math.max(minX + bRx, Math.min(maxX - bRx, cx + bf * span * (0.34 + r1 * 0.66)));
+      const by = y + Math.abs(bf) * hSpan * 0.04 + (r2 - 0.5) * hSpan * 0.02;
+      const shade = r1 * 0.60 + 0.22 + darkBias + vertBoost;
       ctx.fillStyle = snowy
-        ? (r2 > 0.35 ? 'rgb(44,62,48)' : 'rgb(30,44,36)')
+        ? (r2 > 0.35 ? 'rgb(60,78,70)' : 'rgb(46,62,56)')
         : pickFoliageColor(Math.max(0, Math.min(1, shade)));
       ctx.beginPath();
-      ctx.ellipse(bx, by, bRx, bRy, bf * 0.38, 0, Math.PI * 2);
+      ctx.ellipse(bx, by, bRx, bRy, bf * 0.34, 0, Math.PI * 2);
       ctx.fill();
 
-      // Cool off-white snow cap sitting on upper surface of spruce boughs (never pure white)
-      if (snowy && (r1 > 0.16 || frac < 0.35)) {
+      // Muted blue-grey snow cap resting on upper spruce boughs (no extreme black/white noise)
+      if (snowy && (r1 > 0.18 || frac < 0.38)) {
         const capCol = shade > 0.52
-          ? 'rgb(194,200,208)'
+          ? 'rgb(166,178,190)'
           : shade > 0.28
-            ? 'rgb(168,180,196)'
-            : 'rgb(144,160,180)';
+            ? 'rgb(148,162,176)'
+            : 'rgb(130,146,162)';
         ctx.fillStyle = capCol;
         ctx.beginPath();
-        ctx.ellipse(bx, by - bRy * 0.42, bRx * 0.88, Math.max(1.5, bRy * 0.68), bf * 0.34, 0, Math.PI * 2);
+        ctx.ellipse(bx, by - bRy * 0.36, bRx * 0.88, Math.max(2.0, bRy * 0.72), bf * 0.30, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -425,39 +554,23 @@ function drawLeafSilhouette(
   snowy = false,
 ): void {
   if (snowy) {
-    // Bare frosted deciduous branching crown (zero green summer foliage!)
-    ctx.strokeStyle = darkBias < 0 ? 'rgb(76,74,72)' : 'rgb(96,94,90)';
-    ctx.lineCap = 'round';
-    const baseY = cy + ry * 1.05;
-    ctx.lineWidth = Math.max(2.5, rx * 0.16);
-    ctx.beginPath();
-    ctx.moveTo(cx, baseY);
-    ctx.lineTo(cx, cy - ry * 0.22);
-    ctx.stroke();
-
-    const branches = 9;
-    for (let i = 0; i < branches; i++) {
+    // Cohesive frosted winter crown mounds (zero thin stick twigs or trunk pixels at far distance)
+    for (let i = 0; i < 16; i++) {
       const r1 = hash1D(seed + i * 23, 2231);
       const r2 = hash1D(seed + i * 41, 2243);
-      const side = (i % 2 === 0 ? -1 : 1);
-      const bx0 = cx + side * rx * 0.04;
-      const by0 = cy + ry * (0.45 - r1 * 0.72);
-      const bx1 = cx + side * rx * (0.38 + r2 * 0.56);
-      const by1 = by0 - ry * (0.28 + r1 * 0.48);
-      ctx.strokeStyle = r2 > 0.5 ? 'rgb(112,110,108)' : 'rgb(78,76,74)';
-      ctx.lineWidth = Math.max(1.8, rx * 0.09);
+      const ang = r1 * Math.PI * 2;
+      const dist = Math.sqrt(r2);
+      const x = cx + Math.cos(ang) * rx * dist * 0.68;
+      const y = cy + Math.sin(ang) * ry * dist * 0.70;
+      const mRx = Math.max(3.2, rx * 0.42);
+      const mRy = Math.max(2.8, ry * 0.38);
+      const upper = y < cy;
+      ctx.fillStyle = upper
+        ? (r2 > 0.45 ? 'rgb(154,166,180)' : 'rgb(134,148,164)')
+        : (darkBias < 0 ? 'rgb(78,86,94)' : 'rgb(96,104,112)');
       ctx.beginPath();
-      ctx.moveTo(bx0, by0);
-      ctx.lineTo(bx1, by1);
-      ctx.stroke();
-
-      // Thin frosted snow line clinging to upper twig edge
-      ctx.strokeStyle = r1 > 0.4 ? 'rgb(184,194,206)' : 'rgb(156,172,190)';
-      ctx.lineWidth = Math.max(1.4, rx * 0.055);
-      ctx.beginPath();
-      ctx.moveTo((bx0 + bx1) * 0.5, (by0 + by1) * 0.5 - 1.5);
-      ctx.lineTo(bx1, by1 - 1.5);
-      ctx.stroke();
+      ctx.ellipse(x, y, mRx, mRy, ang * 0.4, 0, Math.PI * 2);
+      ctx.fill();
     }
     return;
   }
@@ -471,7 +584,7 @@ function drawLeafSilhouette(
     const shade = hash1D(seed + i * 53, 2221) * 0.68 + 0.16 + darkBias + (y < cy ? 0.14 : -0.22);
     ctx.fillStyle = pickFoliageColor(Math.max(0, Math.min(1, shade)));
     ctx.beginPath();
-    ctx.ellipse(x, y, rx * 0.36, ry * 0.34, ang, 0, Math.PI * 2);
+    ctx.ellipse(x, y, rx * 0.38, ry * 0.36, ang, 0, Math.PI * 2);
     ctx.fill();
   }
 }
@@ -568,7 +681,7 @@ function buildClumpTexture(kind: 'conifer' | 'broadleaf' | 'mixed'): THREE.Canva
  * Builds the Tier 3 far-impostor atlas (4 uneven variants x 6 rows:
  * rows 0..2 normal conifer/broadleaf/mixed; rows 3..5 matching snowy/bare-frosted rows).
  */
-function buildImpostorAtlasTexture(): THREE.CanvasTexture {
+function buildImpostorAtlasTexture(): THREE.Texture {
   const atlasW = IMPOSTOR_ATLAS_COLS * IMPOSTOR_CELL_W;
   const atlasH = IMPOSTOR_ATLAS_ROWS * IMPOSTOR_CELL_H;
   const { canvas: hi, ctx } = makeCanvas(atlasW * 2, atlasH * 2);
@@ -590,25 +703,59 @@ function buildImpostorAtlasTexture(): THREE.CanvasTexture {
       );
     }
   }
-  // Preserve cool off-white snow palette directly (skip green-biased TREE_FOLIAGE_PALETTE dither)
-  const { canvas, ctx: outCtx } = makeCanvas(atlasW, atlasH);
   const src = hi.getContext('2d')!.getImageData(0, 0, hi.width, hi.height).data;
-  const out = outCtx.createImageData(atlasW, atlasH);
-  const dst = out.data;
-  for (let y = 0; y < atlasH; y++) {
-    const sy = Math.min(hi.height - 1, y * 2);
-    for (let x = 0; x < atlasW; x++) {
-      const sx = Math.min(hi.width - 1, x * 2);
-      const si = (sy * hi.width + sx) * 4;
-      const di = (y * atlasW + x) * 4;
-      dst[di] = src[si];
-      dst[di + 1] = src[si + 1];
-      dst[di + 2] = src[si + 2];
-      dst[di + 3] = src[si + 3] >= 128 ? 255 : 0;
+  const dst = new Uint8ClampedArray(atlasW * atlasH * 4);
+  for (let row = 0; row < IMPOSTOR_ATLAS_ROWS; row++) {
+    const cellY0 = row * IMPOSTOR_CELL_H;
+    for (let col = 0; col < IMPOSTOR_ATLAS_COLS; col++) {
+      const cellX0 = col * IMPOSTOR_CELL_W;
+      // Enforce 2 px transparent margin inside each cell so atlas filtering never bleeds
+      for (let py = 2; py < IMPOSTOR_CELL_H - 2; py++) {
+        const y = cellY0 + py;
+        const sy = Math.min(hi.height - 1, y * 2);
+        for (let px = 2; px < IMPOSTOR_CELL_W - 2; px++) {
+          const x = cellX0 + px;
+          const sx = Math.min(hi.width - 1, x * 2);
+          const si = (sy * hi.width + sx) * 4;
+          const di = (y * atlasW + x) * 4;
+          // 2x2 box average to reduce 1px edge sparkle before mip generation
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          let hits = 0;
+          for (let oy = 0; oy < 2; oy++) {
+            const yy = Math.min(hi.height - 1, sy + oy);
+            for (let ox = 0; ox < 2; ox++) {
+              const xx = Math.min(hi.width - 1, sx + ox);
+              const oi = (yy * hi.width + xx) * 4;
+              if (src[oi + 3] >= 128) {
+                r += src[oi];
+                g += src[oi + 1];
+                b += src[oi + 2];
+                hits++;
+              }
+            }
+          }
+          if (hits >= 2) {
+            dst[di] = Math.round(r / hits);
+            dst[di + 1] = Math.round(g / hits);
+            dst[di + 2] = Math.round(b / hits);
+            dst[di + 3] = 255;
+          }
+        }
+      }
     }
   }
-  outCtx.putImageData(out, 0, 0);
-  return makeNearestTexture(canvas, false, true);
+  return makeMipmappedTextureFromRgba(dst, atlasW, atlasH, {
+    alphaTest: 0.45,
+    cellWidth: IMPOSTOR_CELL_W,
+    cellHeight: IMPOSTOR_CELL_H,
+    maxLevels: 5,
+    dilatePasses: 3,
+    mipContrastSoften: 0.28,
+    repeat: false,
+    isColor: true,
+  });
 }
 
 function buildPineTexture(): THREE.CanvasTexture {
@@ -705,7 +852,7 @@ function buildAutumnBroadleafTexture(): THREE.CanvasTexture {
   const w = hi.width;
   const h = hi.height;
   const cx = w * 0.5;
-  const cy = h * 0.46;
+  const cy = h * 0.45;
   const palette = [
     'rgb(122,74,28)',
     'rgb(138,94,32)',
@@ -713,12 +860,44 @@ function buildAutumnBroadleafTexture(): THREE.CanvasTexture {
     'rgb(104,84,32)',
     'rgb(72,62,24)',
   ];
+  // Inner woody stem & branching limbs anchor autumn clusters so no leaves float loose
+  ctx.fillStyle = 'rgb(64,46,30)';
+  ctx.beginPath();
+  ctx.moveTo(cx - 20, h * 0.99);
+  ctx.lineTo(cx - 8, h * 0.36);
+  ctx.lineTo(cx + 8, h * 0.36);
+  ctx.lineTo(cx + 20, h * 0.99);
+  ctx.closePath();
+  ctx.fill();
+
+  const limbAngles = [-1.05, -0.58, -0.18, 0.22, 0.62, 1.08];
+  ctx.strokeStyle = 'rgb(54,38,24)';
+  ctx.lineCap = 'round';
+  for (let i = 0; i < limbAngles.length; i++) {
+    const la = limbAngles[i];
+    const startY = h * (0.76 - (i % 3) * 0.14);
+    const len = w * 0.29 * (0.82 + hash1D(i * 19, 2791) * 0.28);
+    ctx.lineWidth = 13;
+    ctx.beginPath();
+    ctx.moveTo(cx, startY);
+    ctx.lineTo(cx + Math.sin(la) * len, startY - Math.cos(la * 0.65) * len * 0.85);
+    ctx.stroke();
+  }
+
   for (let i = 0; i < 34; i++) {
     const a = hash1D(i * 23, 2711) * Math.PI * 2;
-    const rad = Math.sqrt(hash1D(i * 41, 2719)) * w * 0.34;
+    const rad = Math.pow(hash1D(i * 41, 2719), 0.62) * w * 0.32;
     const lx = cx + Math.cos(a) * rad;
-    const ly = cy + Math.sin(a) * rad * 0.92;
-    const baseR = w * (0.08 + hash1D(i * 59, 2729) * 0.06);
+    const ly = cy + Math.sin(a) * rad * 0.90;
+    const baseR = w * (0.085 + hash1D(i * 59, 2729) * 0.06);
+
+    ctx.strokeStyle = 'rgb(54,38,24)';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(cx, Math.min(h * 0.80, ly + baseR * 0.75));
+    ctx.lineTo(lx, ly);
+    ctx.stroke();
+
     for (let k = 0; k < 14; k++) {
       const ka = hash1D(i * 101 + k * 7, 2741) * Math.PI * 2;
       const kd = hash1D(i * 73 + k * 13, 2753) * baseR;
@@ -747,6 +926,7 @@ function buildAutumnBroadleafTexture(): THREE.CanvasTexture {
       dst[di + 3] = src[si + 3] >= 128 ? 255 : 0;
     }
   }
+  removeDetachedAlphaIslands(dst, out, out, false);
   outCtx.putImageData(img, 0, 0);
   return makeNearestTexture(canvas, false, true);
 }
@@ -1182,16 +1362,15 @@ const BILLBOARD_SPECIES_ORDER: readonly ForestSpeciesCode[] = [
 function buildBillboardAtlasFromNearTextures(
   nearTextures: Record<number, THREE.CanvasTexture>,
   snowTextures: Record<number, THREE.CanvasTexture>,
-): THREE.CanvasTexture {
+): THREE.Texture {
   const atlasW = BILLBOARD_ATLAS_COLS * BILLBOARD_CELL_W;
   const atlasH = BILLBOARD_ATLAS_ROWS * BILLBOARD_CELL_H;
-  const { canvas: outCanvas, ctx: outCtx } = makeCanvas(atlasW, atlasH);
-  const outImg = outCtx.createImageData(atlasW, atlasH);
-  const dst = outImg.data;
+  const dst = new Uint8ClampedArray(atlasW * atlasH * 4);
 
   for (let pass = 0; pass < 2; pass++) {
     const texMap = pass === 0 ? nearTextures : snowTextures;
     const rowBase = pass === 0 ? 0 : BILLBOARD_SNOW_ROW_OFFSET;
+    const isSnowPass = pass === 1;
     for (let sIdx = 0; sIdx < BILLBOARD_SPECIES_ORDER.length; sIdx++) {
       const row = rowBase + sIdx;
       const sp = BILLBOARD_SPECIES_ORDER[sIdx];
@@ -1201,105 +1380,113 @@ function buildBillboardAtlasFromNearTextures(
       const sh = srcCanvas.height;
       const srcData = srcCanvas.getContext('2d')!.getImageData(0, 0, sw, sh).data;
       const crownBaseFrac = speciesCrownBaseFrac(sp);
-      const crownBottomNorm = 1 - crownBaseFrac; // normalized Y in [0..1] from top where crown ends
+      // Extend crown gently downward in mid-range billboards so we never need thin 1-2 px trunk lines
+      const crownBottomNorm = crownBaseFrac > 0.01 ? (sp === SPECIES_CONIFER ? 0.94 : 0.88) : 1.0;
 
       for (let col = 0; col < BILLBOARD_ATLAS_COLS; col++) {
         const cellX0 = col * BILLBOARD_CELL_W;
         const cellY0 = row * BILLBOARD_CELL_H;
         const mirror = col === 1;
-        const xScale = col === 2 ? 0.90 : 1.0;
-        const yShift = col === 1 ? 0.025 : col === 2 ? -0.02 : 0.0;
-        const trunkHalfPx = sp === SPECIES_CONIFER ? 1.5 : 2.1;
+        const xScale = col === 2 ? 0.92 : 1.0;
+        const yShift = col === 1 ? 0.02 : col === 2 ? -0.018 : 0.0;
 
-        for (let py = 0; py < BILLBOARD_CELL_H; py++) {
-          // Keep 1 px side margin so linear/nearest edges stay pristine
-        const ny = py / (BILLBOARD_CELL_H - 1);
-        const dstRow = cellY0 + py;
+        // Enforce 2 px transparent margin inside each cell to guarantee zero atlas edge bleed
+        for (let py = 2; py < BILLBOARD_CELL_H - 2; py++) {
+          const ny = py / (BILLBOARD_CELL_H - 1);
+          const dstRow = cellY0 + py;
+          const crownV = (ny - yShift) / Math.max(0.1, crownBottomNorm);
+          if (crownV < 0 || crownV > 1) continue;
 
-        // Paint bark trunk beneath crown when Tier 1 renders a separate 4-sided trunk
-        let drewTrunk = false;
-        if (crownBaseFrac > 0.01 && ny >= crownBottomNorm - 0.08) {
-          const trunkLean = col === 1 ? 0.5 : col === 2 ? -0.4 : 0.0;
-          const cx = BILLBOARD_CELL_W * 0.5 + trunkLean * (1 - ny);
-          for (let px = 1; px < BILLBOARD_CELL_W - 1; px++) {
-            const dx = Math.abs(px - cx);
-            const halfW = trunkHalfPx * (0.62 + 0.55 * ny);
-            if (dx <= halfW) {
-              const shade = px < cx ? 1 : 0;
+          for (let px = 2; px < BILLBOARD_CELL_W - 2; px++) {
+            const nx = (px / (BILLBOARD_CELL_W - 1) - 0.5) / xScale + 0.5;
+            if (nx < 0 || nx > 1) continue;
+
+            const useMirror = col === 2 ? ny > 0.48 : mirror;
+            const uSample = useMirror ? 1 - nx : nx;
+            const edgeJit = col === 0 ? 0 : Math.sin(ny * 19.0 + col * 2.1) * 0.022;
+            const uClamped = Math.max(0, Math.min(1, uSample + edgeJit));
+
+            const sxCenter = uClamped * (sw - 1);
+            const syCenter = Math.max(0, Math.min(1, crownV)) * (sh - 1);
+            const sx0 = Math.max(0, Math.floor(sxCenter));
+            const sx1 = Math.min(sw - 1, sx0 + 1);
+            const sy0 = Math.max(0, Math.floor(syCenter));
+            const sy1 = Math.min(sh - 1, sy0 + 1);
+
+            // Sample 3x3 neighborhood around center to keep silhouettes cohesive without 1 px twigs/dots
+            let rSum = 0;
+            let gSum = 0;
+            let bSum = 0;
+            let hits = 0;
+            for (let oy = 0; oy < 2; oy++) {
+              const yy = oy === 0 ? sy0 : sy1;
+              for (let ox = 0; ox < 2; ox++) {
+                const xx = ox === 0 ? sx0 : sx1;
+                const idx = (yy * sw + xx) * 4;
+                if (srcData[idx + 3] >= 128) {
+                  rSum += srcData[idx];
+                  gSum += srcData[idx + 1];
+                  bSum += srcData[idx + 2];
+                  hits++;
+                }
+              }
+            }
+
+            // Always require >= 2 hits (avoid single-pixel stray tips/twigs aliasing into noise)
+            if (hits >= 2) {
               const di = (dstRow * atlasW + (cellX0 + px)) * 4;
-              dst[di] = shade ? 74 : 46;
-              dst[di + 1] = shade ? 52 : 34;
-              dst[di + 2] = shade ? 34 : 22;
+              const skirtDark = crownV > 0.80 ? 0.88 : 1.0;
+              let r = (rSum / hits) * skirtDark;
+              let g = (gSum / hits) * skirtDark;
+              let b = (bSum / hits) * skirtDark;
+              if (isSnowPass) {
+                // Soften extreme dark-vs-white contrast on snowy mid-range impostors
+                r = 0.78 * r + 0.22 * 108;
+                g = 0.78 * g + 0.22 * 120;
+                b = 0.78 * b + 0.22 * 132;
+              }
+              dst[di] = Math.round(Math.max(0, Math.min(255, r)));
+              dst[di + 1] = Math.round(Math.max(0, Math.min(255, g)));
+              dst[di + 2] = Math.round(Math.max(0, Math.min(255, b)));
               dst[di + 3] = 255;
             }
           }
-          drewTrunk = true;
         }
 
-        // Map cell vertical coordinate onto the near texture crown region [0..crownBottomNorm]
-        const crownV = crownBaseFrac > 0.01 ? (ny - yShift) / Math.max(0.1, crownBottomNorm) : ny - yShift;
-        if (crownV < 0 || crownV > 1) continue;
-
-        for (let px = 1; px < BILLBOARD_CELL_W - 1; px++) {
-          const nx = (px / (BILLBOARD_CELL_W - 1) - 0.5) / xScale + 0.5;
-          if (nx < 0 || nx > 1) continue;
-
-          // Subtle bough twist in variant 2: mirror upper/lower differently so it isn't a pure flip
-          const useMirror = col === 2 ? ny > 0.48 : mirror;
-          const uSample = useMirror ? 1 - nx : nx;
-          // Mild asymmetric horizontal jitter on variant 1/2 branches
-          const edgeJit = col === 0 ? 0 : (Math.sin(ny * 19.0 + col * 2.1) * 0.025);
-          const uClamped = Math.max(0, Math.min(1, uSample + edgeJit));
-
-          const sxCenter = uClamped * (sw - 1);
-          const syCenter = Math.max(0, Math.min(1, crownV)) * (sh - 1);
-          const sx0 = Math.max(0, Math.floor(sxCenter));
-          const sx1 = Math.min(sw - 1, sx0 + 1);
-          const sy0 = Math.max(0, Math.floor(syCenter));
-          const sy1 = Math.min(sh - 1, sy0 + 1);
-
-          // Box sample 2x2 texels so thin tips, snags, and pine pads preserve silhouette cleanly
-          let rSum = 0;
-          let gSum = 0;
-          let bSum = 0;
-          let hits = 0;
-          const pts = [
-            (sy0 * sw + sx0) * 4,
-            (sy0 * sw + sx1) * 4,
-            (sy1 * sw + sx0) * 4,
-            (sy1 * sw + sx1) * 4,
-          ];
-          for (let k = 0; k < 4; k++) {
-            const idx = pts[k];
-            if (srcData[idx + 3] >= 128) {
-              rSum += srcData[idx];
-              gSum += srcData[idx + 1];
-              bSum += srcData[idx + 2];
-              hits++;
+        // Remove isolated 1-pixel specks inside each cell so distant impostors never flicker as dots
+        for (let py = 2; py < BILLBOARD_CELL_H - 2; py++) {
+          for (let px = 2; px < BILLBOARD_CELL_W - 2; px++) {
+            const x = cellX0 + px;
+            const y = cellY0 + py;
+            const di = (y * atlasW + x) * 4;
+            if (dst[di + 3] === 0) continue;
+            let nb = 0;
+            if (dst[((y - 1) * atlasW + x) * 4 + 3] > 0) nb++;
+            if (dst[((y + 1) * atlasW + x) * 4 + 3] > 0) nb++;
+            if (dst[(y * atlasW + (x - 1)) * 4 + 3] > 0) nb++;
+            if (dst[(y * atlasW + (x + 1)) * 4 + 3] > 0) nb++;
+            if (nb === 0) {
+              dst[di] = 0;
+              dst[di + 1] = 0;
+              dst[di + 2] = 0;
+              dst[di + 3] = 0;
             }
-          }
-
-          // Require >= 1 hit near the crown tip/branches (preserve silhouette) or >= 2 in body
-          const minHits = ny < 0.25 || sp === SPECIES_DEAD_TREE || sp === SPECIES_PINE ? 1 : 2;
-          if (hits >= minHits) {
-            const di = (dstRow * atlasW + (cellX0 + px)) * 4;
-            // Subtle darker shade where lower foliage overlaps trunk skirt
-            const skirtDark = drewTrunk && crownV > 0.78 ? 0.86 : 1.0;
-            dst[di] = Math.round((rSum / hits) * skirtDark);
-            dst[di + 1] = Math.round((gSum / hits) * skirtDark);
-            dst[di + 2] = Math.round((bSum / hits) * skirtDark);
-            dst[di + 3] = 255;
           }
         }
       }
     }
   }
-  }
 
-  outCtx.putImageData(outImg, 0, 0);
-  const atlasTex = makeNearestTexture(outCanvas, false, true);
-  atlasTex.generateMipmaps = false;
-  return atlasTex;
+  return makeMipmappedTextureFromRgba(dst, atlasW, atlasH, {
+    alphaTest: 0.45,
+    cellWidth: BILLBOARD_CELL_W,
+    cellHeight: BILLBOARD_CELL_H,
+    maxLevels: 5,
+    dilatePasses: 3,
+    mipContrastSoften: 0.24,
+    repeat: false,
+    isColor: true,
+  });
 }
 
 function downsampleAlphaCutout(hi: HTMLCanvasElement, outW: number, outH: number): THREE.CanvasTexture {
@@ -1321,6 +1508,7 @@ function downsampleAlphaCutout(hi: HTMLCanvasElement, outW: number, outH: number
       dst[di + 3] = src[si + 3] >= 128 ? 255 : 0;
     }
   }
+  removeDetachedAlphaIslands(dst, outW, outH, true);
   outCtx.putImageData(img, 0, 0);
   return makeNearestTexture(canvas, false, true);
 }
@@ -2063,23 +2251,23 @@ function buildSnowJuniperTexture(): THREE.CanvasTexture {
 }
 
 export function createFoliageTextures(): FoliageTextureSet {
-  const conifer = buildConiferTexture();
-  const broadleaf = buildLeafCrown(128, 1701, false);
-  const birch = buildLeafCrown(128, 1801, true);
-  const dwarfPine = buildDwarfPineTexture();
-  const pine = buildPineTexture();
-  const willow = buildWillowTexture();
-  const autumnBroadleaf = buildAutumnBroadleafTexture();
-  const deadTree = buildDeadTreeTexture();
+  const coniferRaw = buildConiferTexture();
+  const broadleafRaw = buildLeafCrown(128, 1701, false);
+  const birchRaw = buildLeafCrown(128, 1801, true);
+  const dwarfPineRaw = buildDwarfPineTexture();
+  const pineRaw = buildPineTexture();
+  const willowRaw = buildWillowTexture();
+  const autumnBroadleafRaw = buildAutumnBroadleafTexture();
+  const deadTreeRaw = buildDeadTreeTexture();
 
-  const coniferSnow = buildConiferSnowTexture();
-  const broadleafBare = buildBareFrostedCrown(4701, false, false);
-  const birchBare = buildBareFrostedCrown(4801, true, false);
-  const dwarfPineSnow = buildDwarfPineSnowTexture();
-  const pineSnow = buildPineSnowTexture();
-  const willowBare = buildWillowBareTexture();
-  const autumnBare = buildBareFrostedCrown(4751, false, true);
-  const deadTreeSnow = buildDeadTreeSnowTexture();
+  const coniferSnowRaw = buildConiferSnowTexture();
+  const broadleafBareRaw = buildBareFrostedCrown(4701, false, false);
+  const birchBareRaw = buildBareFrostedCrown(4801, true, false);
+  const dwarfPineSnowRaw = buildDwarfPineSnowTexture();
+  const pineSnowRaw = buildPineSnowTexture();
+  const willowBareRaw = buildWillowBareTexture();
+  const autumnBareRaw = buildBareFrostedCrown(4751, false, true);
+  const deadTreeSnowRaw = buildDeadTreeSnowTexture();
 
   const bush = buildBushTexture();
   const fern = buildFernTexture();
@@ -2105,32 +2293,68 @@ export function createFoliageTextures(): FoliageTextureSet {
   const snowStone = buildSnowStoneTexture();
   const snowJuniper = buildSnowJuniperTexture();
 
-  const coniferClump = buildClumpTexture('conifer');
-  const broadleafClump = buildClumpTexture('broadleaf');
-  const mixedClump = buildClumpTexture('mixed');
+  const coniferClumpRaw = buildClumpTexture('conifer');
+  const broadleafClumpRaw = buildClumpTexture('broadleaf');
+  const mixedClumpRaw = buildClumpTexture('mixed');
   const billboardAtlas = buildBillboardAtlasFromNearTextures(
     {
-      [SPECIES_CONIFER]: conifer,
-      [SPECIES_BROADLEAF]: broadleaf,
-      [SPECIES_BIRCH]: birch,
-      [SPECIES_DWARF_PINE]: dwarfPine,
-      [SPECIES_PINE]: pine,
-      [SPECIES_WILLOW]: willow,
-      [SPECIES_AUTUMN_BROADLEAF]: autumnBroadleaf,
-      [SPECIES_DEAD_TREE]: deadTree,
+      [SPECIES_CONIFER]: coniferRaw,
+      [SPECIES_BROADLEAF]: broadleafRaw,
+      [SPECIES_BIRCH]: birchRaw,
+      [SPECIES_DWARF_PINE]: dwarfPineRaw,
+      [SPECIES_PINE]: pineRaw,
+      [SPECIES_WILLOW]: willowRaw,
+      [SPECIES_AUTUMN_BROADLEAF]: autumnBroadleafRaw,
+      [SPECIES_DEAD_TREE]: deadTreeRaw,
     },
     {
-      [SPECIES_CONIFER]: coniferSnow,
-      [SPECIES_BROADLEAF]: broadleafBare,
-      [SPECIES_BIRCH]: birchBare,
-      [SPECIES_DWARF_PINE]: dwarfPineSnow,
-      [SPECIES_PINE]: pineSnow,
-      [SPECIES_WILLOW]: willowBare,
-      [SPECIES_AUTUMN_BROADLEAF]: autumnBare,
-      [SPECIES_DEAD_TREE]: deadTreeSnow,
+      [SPECIES_CONIFER]: coniferSnowRaw,
+      [SPECIES_BROADLEAF]: broadleafBareRaw,
+      [SPECIES_BIRCH]: birchBareRaw,
+      [SPECIES_DWARF_PINE]: dwarfPineSnowRaw,
+      [SPECIES_PINE]: pineSnowRaw,
+      [SPECIES_WILLOW]: willowBareRaw,
+      [SPECIES_AUTUMN_BROADLEAF]: autumnBareRaw,
+      [SPECIES_DEAD_TREE]: deadTreeSnowRaw,
     },
   );
   const impostorAtlas = buildImpostorAtlasTexture();
+
+  const toMipTree = (src: THREE.CanvasTexture, mipContrastSoften: number): THREE.Texture => {
+    const tex = makeMipmappedTextureFromCanvas(src.image as HTMLCanvasElement, {
+      alphaTest: 0.45,
+      maxLevels: 5,
+      dilatePasses: 3,
+      mipContrastSoften,
+      repeat: false,
+      isColor: true,
+    });
+    src.dispose();
+    return tex;
+  };
+
+  const conifer = toMipTree(coniferRaw, 0.16);
+  const broadleaf = toMipTree(broadleafRaw, 0.14);
+  const birch = toMipTree(birchRaw, 0.14);
+  const dwarfPine = toMipTree(dwarfPineRaw, 0.16);
+  const pine = toMipTree(pineRaw, 0.16);
+  const willow = toMipTree(willowRaw, 0.14);
+  const autumnBroadleaf = toMipTree(autumnBroadleafRaw, 0.14);
+  const deadTree = toMipTree(deadTreeRaw, 0.18);
+
+  const coniferSnow = toMipTree(coniferSnowRaw, 0.22);
+  const broadleafBare = toMipTree(broadleafBareRaw, 0.22);
+  const birchBare = toMipTree(birchBareRaw, 0.22);
+  const dwarfPineSnow = toMipTree(dwarfPineSnowRaw, 0.22);
+  const pineSnow = toMipTree(pineSnowRaw, 0.22);
+  const willowBare = toMipTree(willowBareRaw, 0.22);
+  const autumnBare = toMipTree(autumnBareRaw, 0.22);
+  const deadTreeSnow = toMipTree(deadTreeSnowRaw, 0.22);
+
+  const coniferClump = toMipTree(coniferClumpRaw, 0.26);
+  const broadleafClump = toMipTree(broadleafClumpRaw, 0.26);
+  const mixedClump = toMipTree(mixedClumpRaw, 0.26);
+
   return {
     conifer,
     broadleaf,
