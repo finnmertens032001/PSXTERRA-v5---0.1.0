@@ -5,6 +5,8 @@
  * ZERO Three.js or DOM imports.
  */
 
+import type { SnowMode } from '../world/snowZones';
+
 export const BIOME_UNKNOWN = 0;
 export const BIOME_FOREST = 1;
 export const BIOME_GRASS = 2;
@@ -64,7 +66,7 @@ export const COARSE_DEM_ZOOM = 10;
 export const ANALYSIS_GRID_SIZE = 192;
 export const MAX_MAP_SIZE_KM = 7;
 export const MIN_MAP_SIZE_KM = 1;
-export const MAP_DATA_VERSION = 10;
+export const MAP_DATA_VERSION = 11;
 
 export type RiverClass = 'stream' | 'river' | 'main';
 
@@ -89,6 +91,8 @@ export interface MapSliderParams {
   erosionStrength: number;
   meandering: number;
   beachWidth: number;
+  snowMode: SnowMode;
+  snowLineM: number;
 }
 
 export const DEFAULT_MAP_SLIDERS: MapSliderParams = {
@@ -105,6 +109,8 @@ export const DEFAULT_MAP_SLIDERS: MapSliderParams = {
   erosionStrength: 1.0,
   meandering: 1.0,
   beachWidth: 1.0,
+  snowMode: 'auto',
+  snowLineM: 1700,
 };
 
 export interface MapGenerationParams extends MapSliderParams {

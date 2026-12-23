@@ -30,6 +30,8 @@ import {
   getBiomeViewColor,
   type ForestTypeCode,
 } from '../world/biomeEcology';
+import { computeSnowRgb, evaluateSnowAt } from '../world/snowZones';
+import { fbm2D } from '../core/noise';
 
 export type MapEditorTool = 'select' | 'river' | 'fillLake' | 'pondCircle' | 'pondPoly';
 export type MapViewMode = 'relief' | 'biome';
@@ -133,6 +135,13 @@ export class MapEditor2D {
   private relief: CoarseReliefData | null = null;
   private reliefCanvas: HTMLCanvasElement | null = null;
   private biomeCanvas: HTMLCanvasElement | null = null;
+  private snowOverlayCanvas: HTMLCanvasElement | null = null;
+  private snowConfig: { enabled: boolean; baseSnowLineM: number; seed: number } = {
+    enabled: false,
+    baseSnowLineM: 1800,
+    seed: 0,
+  };
+  private lastBiomePreview: { preview: MapPreviewData; lat: number; treeLineM: number } | null = null;
   private viewMode: MapViewMode = 'relief';
   private innerSizeM = 7000;
 
@@ -230,7 +239,112 @@ export class MapEditor2D {
     this.needsRender = true;
   }
 
-  setBiomePreview(preview: MapPreviewData, lat: number, treeLineM: number): void {
+  setSnowConfig(cfg: { enabled: boolean; baseSnowLineM: number; seed: number }): void {
+    this.snowConfig = { ...cfg };
+    if (this.lastBiomePreview) {
+      this.setBiomePreview(
+        this.lastBiomePreview.preview,
+        this.lastBiomePreview.lat,
+        this.lastBiomePreview.treeLineM,
+        this.snowConfig,
+      );
+    } else {
+      this.snowOverlayCanvas = null;
+      this.needsRender = true;
+    }
+  }
+
+  private buildSnowOverlayCanvas(preview: MapPreviewData): HTMLCanvasElement | null {
+    if (!this.snowConfig.enabled) return null;
+    const g = preview.gridSize;
+    const n = Math.min(128, g);
+    const cellM = preview.sizeM / Math.max(1, n - 1);
+    const off = document.createElement('canvas');
+    off.width = n;
+    off.height = n;
+    const octx = off.getContext('2d');
+    if (!octx) return null;
+    const img = octx.createImageData(n, n);
+    const d = img.data;
+    const half = preview.sizeM * 0.5;
+    let anySnow = false;
+
+    const sampleH = (ix: number, iz: number): number => {
+      const gx = clamp(Math.round((clamp(ix, 0, n - 1) / Math.max(1, n - 1)) * (g - 1)), 0, g - 1);
+      const gz = clamp(Math.round((clamp(iz, 0, n - 1) / Math.max(1, n - 1)) * (g - 1)), 0, g - 1);
+      return preview.heights[gz * g + gx];
+    };
+
+    for (let z = 0; z < n; z++) {
+      const wz = -half + (z / Math.max(1, n - 1)) * preview.sizeM;
+      const sz = Math.min(g - 1, Math.round((z / Math.max(1, n - 1)) * (g - 1)));
+      for (let x = 0; x < n; x++) {
+        const sx = Math.min(g - 1, Math.round((x / Math.max(1, n - 1)) * (g - 1)));
+        const si = sz * g + sx;
+        if (!Number.isNaN(preview.waterSurface[si])) continue;
+        const h = sampleH(x, z);
+        if (h <= this.snowConfig.baseSnowLineM - 220) continue;
+        const wx = -half + (x / Math.max(1, n - 1)) * preview.sizeM;
+        const hL = sampleH(x - 1, z);
+        const hR = sampleH(x + 1, z);
+        const hU = sampleH(x, z - 1);
+        const hD = sampleH(x, z + 1);
+        const dx = (hR - hL) / Math.max(1, 2 * cellM);
+        const dz = (hD - hU) / Math.max(1, 2 * cellM);
+        const nLen = Math.hypot(-dx, 1, -dz) || 1;
+        const slopeDeg = Math.acos(clamp(1 / nLen, 0, 1)) * (180 / Math.PI);
+        const northFacing = clamp(dz / nLen, -1, 1);
+        const lap = (hL + hR + hU + hD) * 0.25 - h;
+        const ridgeCurv = clamp((-lap / Math.max(1, cellM)) * 6.5, -1, 1);
+        const s = evaluateSnowAt({
+          wx,
+          wz,
+          elevM: h,
+          slopeDeg,
+          ridgeCurv,
+          northFacing,
+          baseSnowLineM: this.snowConfig.baseSnowLineM,
+          enabled: true,
+          seed: this.snowConfig.seed,
+        });
+        if (s.coverage <= 0.02) continue;
+        anySnow = true;
+        const dN = fbm2D(wx * 0.008, wz * 0.008, 2, this.snowConfig.seed + 601);
+        const rN = Math.sin(wz * 0.03 + wx * 0.01) * 0.5 + 0.5;
+        const [sr, sg, sb] = computeSnowRgb({
+          coverage: 1,
+          dusting: s.dusting,
+          deep: s.deep,
+          ridgeCurv,
+          detailNoise01: dN,
+          rippleNoise01: rN,
+          glintRoll01: 0,
+          baseR: 170,
+          baseG: 180,
+          baseB: 194,
+        });
+        const o = (z * n + x) * 4;
+        d[o] = Math.round(sr);
+        d[o + 1] = Math.round(sg);
+        d[o + 2] = Math.round(sb);
+        d[o + 3] = Math.round(clamp(s.coverage * 0.88, 0, 0.88) * 255);
+      }
+    }
+    if (!anySnow) return null;
+    octx.putImageData(img, 0, 0);
+    return off;
+  }
+
+  setBiomePreview(
+    preview: MapPreviewData,
+    lat: number,
+    treeLineM: number,
+    snowCfg?: { enabled: boolean; baseSnowLineM: number; seed: number },
+  ): void {
+    this.lastBiomePreview = { preview, lat, treeLineM };
+    if (snowCfg) this.snowConfig = { ...snowCfg };
+    this.snowOverlayCanvas = this.buildSnowOverlayCanvas(preview);
+
     const eco =
       preview.ecology ??
       computeMapEcology({
@@ -259,8 +373,13 @@ export class MapEditor2D {
       const d = img.data;
       const g = preview.gridSize;
       const weights = new Float32Array(FOREST_WEIGHT_COUNT);
+      const half = preview.sizeM * 0.5;
+      const cellM = preview.sizeM / Math.max(1, g - 1);
       for (let z = 0; z < n; z++) {
         const sz = Math.min(g - 1, Math.round((z / Math.max(1, n - 1)) * (g - 1)));
+        const szU = Math.max(0, sz - 1);
+        const szD = Math.min(g - 1, sz + 1);
+        const wz = -half + (sz / Math.max(1, g - 1)) * preview.sizeM;
         for (let x = 0; x < n; x++) {
           const sx = Math.min(g - 1, Math.round((x / Math.max(1, n - 1)) * (g - 1)));
           const si = sz * g + sx;
@@ -298,6 +417,55 @@ export class MapEditor2D {
               ];
             }
           }
+
+          if (this.snowConfig.enabled && !isWater) {
+            const h = preview.heights[si];
+            if (h > this.snowConfig.baseSnowLineM - 220) {
+              const sxL = Math.max(0, sx - 1);
+              const sxR = Math.min(g - 1, sx + 1);
+              const hL = preview.heights[sz * g + sxL];
+              const hR = preview.heights[sz * g + sxR];
+              const hU = preview.heights[szU * g + sx];
+              const hD = preview.heights[szD * g + sx];
+              const dx = (hR - hL) / Math.max(1, (sxR - sxL) * cellM);
+              const dz = (hD - hU) / Math.max(1, (szD - szU) * cellM);
+              const nLen = Math.hypot(-dx, 1, -dz) || 1;
+              const slopeDeg = Math.acos(clamp(1 / nLen, 0, 1)) * (180 / Math.PI);
+              const northFacing = clamp(dz / nLen, -1, 1);
+              const lap = (hL + hR + hU + hD) * 0.25 - h;
+              const ridgeCurv = clamp((-lap / Math.max(1, cellM)) * 6.5, -1, 1);
+              const wx = -half + (sx / Math.max(1, g - 1)) * preview.sizeM;
+              const s = evaluateSnowAt({
+                wx,
+                wz,
+                elevM: h,
+                slopeDeg,
+                ridgeCurv,
+                northFacing,
+                baseSnowLineM: this.snowConfig.baseSnowLineM,
+                enabled: true,
+                seed: this.snowConfig.seed,
+              });
+              if (s.coverage > 0.01) {
+                const dN = fbm2D(wx * 0.008, wz * 0.008, 2, this.snowConfig.seed + 601);
+                const rN = Math.sin(wz * 0.03 + wx * 0.01) * 0.5 + 0.5;
+                const [sr, sg, sb] = computeSnowRgb({
+                  coverage: s.coverage,
+                  dusting: s.dusting,
+                  deep: s.deep,
+                  ridgeCurv,
+                  detailNoise01: dN,
+                  rippleNoise01: rN,
+                  glintRoll01: 0,
+                  baseR: rgb[0],
+                  baseG: rgb[1],
+                  baseB: rgb[2],
+                });
+                rgb = [Math.round(sr), Math.round(sg), Math.round(sb)];
+              }
+            }
+          }
+
           const o = i * 4;
           d[o] = rgb[0];
           d[o + 1] = rgb[1];
@@ -972,6 +1140,9 @@ export class MapEditor2D {
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(this.biomeCanvas, il.sx, il.sy, ir.sx - il.sx, ir.sy - il.sy);
       ctx.imageSmoothingEnabled = true;
+    } else if (this.viewMode === 'relief' && this.snowOverlayCanvas && this.snowConfig.enabled) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(this.snowOverlayCanvas, il.sx, il.sy, ir.sx - il.sx, ir.sy - il.sy);
     }
     ctx.fillStyle = this.viewMode === 'biome' ? 'rgba(10, 9, 7, 0.52)' : 'rgba(10, 9, 7, 0.24)';
     ctx.fillRect(tl.sx, tl.sy, br.sx - tl.sx, Math.max(0, il.sy - tl.sy));

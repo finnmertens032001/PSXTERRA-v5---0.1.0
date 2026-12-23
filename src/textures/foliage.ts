@@ -23,12 +23,14 @@ import {
 } from '../world/forestField';
 
 export const BILLBOARD_ATLAS_COLS = 3;
-export const BILLBOARD_ATLAS_ROWS = 8;
+export const BILLBOARD_SNOW_ROW_OFFSET = 8;
+export const BILLBOARD_ATLAS_ROWS = 16;
 export const BILLBOARD_CELL_W = 64;
 export const BILLBOARD_CELL_H = 96;
 
 export const IMPOSTOR_ATLAS_COLS = 4;
-export const IMPOSTOR_ATLAS_ROWS = 3;
+export const IMPOSTOR_SNOW_ROW_OFFSET = 3;
+export const IMPOSTOR_ATLAS_ROWS = 6;
 export const IMPOSTOR_CELL_W = 128;
 export const IMPOSTOR_CELL_H = 80;
 
@@ -41,6 +43,15 @@ export interface FoliageTextureSet {
   willow: THREE.CanvasTexture;
   autumnBroadleaf: THREE.CanvasTexture;
   deadTree: THREE.CanvasTexture;
+  // Snowy / frosted near variants (1:1 matched to billboardAtlas rows 8..15)
+  coniferSnow: THREE.CanvasTexture;
+  broadleafBare: THREE.CanvasTexture;
+  birchBare: THREE.CanvasTexture;
+  dwarfPineSnow: THREE.CanvasTexture;
+  pineSnow: THREE.CanvasTexture;
+  willowBare: THREE.CanvasTexture;
+  autumnBare: THREE.CanvasTexture;
+  deadTreeSnow: THREE.CanvasTexture;
   bush: THREE.CanvasTexture;
   fern: THREE.CanvasTexture;
   grassTuft: THREE.CanvasTexture;
@@ -57,6 +68,13 @@ export interface FoliageTextureSet {
   blueberry: THREE.CanvasTexture;
   alpineMoss: THREE.CanvasTexture;
   lichenBoulder: THREE.CanvasTexture;
+  // Snowy ground flora & stones
+  snowBush: THREE.CanvasTexture;
+  frostedGrass: THREE.CanvasTexture;
+  frozenSeedHead: THREE.CanvasTexture;
+  hardyWhiteFlower: THREE.CanvasTexture;
+  snowStone: THREE.CanvasTexture;
+  snowJuniper: THREE.CanvasTexture;
   coniferClump: THREE.CanvasTexture;
   broadleafClump: THREE.CanvasTexture;
   mixedClump: THREE.CanvasTexture;
@@ -334,10 +352,11 @@ function drawSpruceSilhouette(
   darkBias: number,
   minX: number,
   maxX: number,
+  snowy = false,
 ): void {
   const hSpan = botY - topY;
   // Thin shaded inner trunk spine
-  ctx.fillStyle = 'rgb(44,34,22)';
+  ctx.fillStyle = snowy ? 'rgb(52,44,36)' : 'rgb(44,34,22)';
   ctx.fillRect(cx - Math.max(1.5, halfW * 0.08), topY + hSpan * 0.25, Math.max(3, halfW * 0.16), hSpan * 0.75);
 
   const tiers = 12;
@@ -346,7 +365,9 @@ function drawSpruceSilhouette(
     const y = topY + hSpan * frac;
     const span = halfW * (0.14 + Math.pow(frac, 0.82) * 0.86);
     const vertBoost = (1 - frac) * 0.14 - frac * 0.20;
-    const darkCol = pickFoliageColor(Math.max(0, Math.min(1, 0.12 + darkBias + vertBoost)));
+    const darkCol = snowy
+      ? 'rgb(30,44,36)'
+      : pickFoliageColor(Math.max(0, Math.min(1, 0.12 + darkBias + vertBoost)));
     const leftX = Math.max(minX, cx - span * 0.82);
     const rightX = Math.min(maxX, cx + span * 0.82);
 
@@ -370,10 +391,25 @@ function drawSpruceSilhouette(
       const bx = Math.max(minX + bRx, Math.min(maxX - bRx, cx + bf * span * (0.35 + r1 * 0.65)));
       const by = y + Math.abs(bf) * hSpan * 0.04 + (r2 - 0.5) * hSpan * 0.025;
       const shade = r1 * 0.65 + 0.18 + darkBias + vertBoost;
-      ctx.fillStyle = pickFoliageColor(Math.max(0, Math.min(1, shade)));
+      ctx.fillStyle = snowy
+        ? (r2 > 0.35 ? 'rgb(44,62,48)' : 'rgb(30,44,36)')
+        : pickFoliageColor(Math.max(0, Math.min(1, shade)));
       ctx.beginPath();
       ctx.ellipse(bx, by, bRx, bRy, bf * 0.38, 0, Math.PI * 2);
       ctx.fill();
+
+      // Cool off-white snow cap sitting on upper surface of spruce boughs (never pure white)
+      if (snowy && (r1 > 0.16 || frac < 0.35)) {
+        const capCol = shade > 0.52
+          ? 'rgb(194,200,208)'
+          : shade > 0.28
+            ? 'rgb(168,180,196)'
+            : 'rgb(144,160,180)';
+        ctx.fillStyle = capCol;
+        ctx.beginPath();
+        ctx.ellipse(bx, by - bRy * 0.42, bRx * 0.88, Math.max(1.5, bRy * 0.68), bf * 0.34, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
 }
@@ -386,7 +422,45 @@ function drawLeafSilhouette(
   ry: number,
   seed: number,
   darkBias: number,
+  snowy = false,
 ): void {
+  if (snowy) {
+    // Bare frosted deciduous branching crown (zero green summer foliage!)
+    ctx.strokeStyle = darkBias < 0 ? 'rgb(76,74,72)' : 'rgb(96,94,90)';
+    ctx.lineCap = 'round';
+    const baseY = cy + ry * 1.05;
+    ctx.lineWidth = Math.max(2.5, rx * 0.16);
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY);
+    ctx.lineTo(cx, cy - ry * 0.22);
+    ctx.stroke();
+
+    const branches = 9;
+    for (let i = 0; i < branches; i++) {
+      const r1 = hash1D(seed + i * 23, 2231);
+      const r2 = hash1D(seed + i * 41, 2243);
+      const side = (i % 2 === 0 ? -1 : 1);
+      const bx0 = cx + side * rx * 0.04;
+      const by0 = cy + ry * (0.45 - r1 * 0.72);
+      const bx1 = cx + side * rx * (0.38 + r2 * 0.56);
+      const by1 = by0 - ry * (0.28 + r1 * 0.48);
+      ctx.strokeStyle = r2 > 0.5 ? 'rgb(112,110,108)' : 'rgb(78,76,74)';
+      ctx.lineWidth = Math.max(1.8, rx * 0.09);
+      ctx.beginPath();
+      ctx.moveTo(bx0, by0);
+      ctx.lineTo(bx1, by1);
+      ctx.stroke();
+
+      // Thin frosted snow line clinging to upper twig edge
+      ctx.strokeStyle = r1 > 0.4 ? 'rgb(184,194,206)' : 'rgb(156,172,190)';
+      ctx.lineWidth = Math.max(1.4, rx * 0.055);
+      ctx.beginPath();
+      ctx.moveTo((bx0 + bx1) * 0.5, (by0 + by1) * 0.5 - 1.5);
+      ctx.lineTo(bx1, by1 - 1.5);
+      ctx.stroke();
+    }
+    return;
+  }
   for (let i = 0; i < 20; i++) {
     const r1 = hash1D(seed + i * 23, 2203);
     const r2 = hash1D(seed + i * 41, 2213);
@@ -410,6 +484,7 @@ function drawUnevenClumpCell(
   cellH: number,
   kind: 'conifer' | 'broadleaf' | 'mixed',
   variant: number,
+  snowy = false,
 ): void {
   ctx.save();
   ctx.beginPath();
@@ -459,6 +534,7 @@ function drawUnevenClumpCell(
           darkBias,
           minX,
           maxX,
+          snowy,
         );
       } else {
         const spanH = botY - treeTop;
@@ -472,6 +548,7 @@ function drawUnevenClumpCell(
           spanH * 0.44,
           idx * 113 + vSalt,
           darkBias,
+          snowy,
         );
       }
     }
@@ -483,13 +560,13 @@ function buildClumpTexture(kind: 'conifer' | 'broadleaf' | 'mixed'): THREE.Canva
   const outW = 192;
   const outH = 128;
   const { canvas: hi, ctx } = makeCanvas(outW * 2, outH * 2);
-  drawUnevenClumpCell(ctx, 0, 0, hi.width, hi.height, kind, 0);
+  drawUnevenClumpCell(ctx, 0, 0, hi.width, hi.height, kind, 0, false);
   return downscaleAlphaCut(hi, outW, outH);
 }
 
 /**
- * Builds the Tier 3 far-impostor atlas (4 uneven variants x 3 canopy kinds: conifer, broadleaf, mixed).
- * Every cell has serrated multi-crown tops, shaded interior valleys, and ragged lower skirts.
+ * Builds the Tier 3 far-impostor atlas (4 uneven variants x 6 rows:
+ * rows 0..2 normal conifer/broadleaf/mixed; rows 3..5 matching snowy/bare-frosted rows).
  */
 function buildImpostorAtlasTexture(): THREE.CanvasTexture {
   const atlasW = IMPOSTOR_ATLAS_COLS * IMPOSTOR_CELL_W;
@@ -498,6 +575,8 @@ function buildImpostorAtlasTexture(): THREE.CanvasTexture {
   const kinds: Array<'conifer' | 'broadleaf' | 'mixed'> = ['conifer', 'broadleaf', 'mixed'];
 
   for (let row = 0; row < IMPOSTOR_ATLAS_ROWS; row++) {
+    const snowy = row >= IMPOSTOR_SNOW_ROW_OFFSET;
+    const kind = kinds[row % 3];
     for (let col = 0; col < IMPOSTOR_ATLAS_COLS; col++) {
       drawUnevenClumpCell(
         ctx,
@@ -505,12 +584,31 @@ function buildImpostorAtlasTexture(): THREE.CanvasTexture {
         row * IMPOSTOR_CELL_H * 2,
         IMPOSTOR_CELL_W * 2,
         IMPOSTOR_CELL_H * 2,
-        kinds[row],
+        kind,
         col,
+        snowy,
       );
     }
   }
-  return downscaleAlphaCut(hi, atlasW, atlasH);
+  // Preserve cool off-white snow palette directly (skip green-biased TREE_FOLIAGE_PALETTE dither)
+  const { canvas, ctx: outCtx } = makeCanvas(atlasW, atlasH);
+  const src = hi.getContext('2d')!.getImageData(0, 0, hi.width, hi.height).data;
+  const out = outCtx.createImageData(atlasW, atlasH);
+  const dst = out.data;
+  for (let y = 0; y < atlasH; y++) {
+    const sy = Math.min(hi.height - 1, y * 2);
+    for (let x = 0; x < atlasW; x++) {
+      const sx = Math.min(hi.width - 1, x * 2);
+      const si = (sy * hi.width + sx) * 4;
+      const di = (y * atlasW + x) * 4;
+      dst[di] = src[si];
+      dst[di + 1] = src[si + 1];
+      dst[di + 2] = src[si + 2];
+      dst[di + 3] = src[si + 3] >= 128 ? 255 : 0;
+    }
+  }
+  outCtx.putImageData(out, 0, 0);
+  return makeNearestTexture(canvas, false, true);
 }
 
 function buildPineTexture(): THREE.CanvasTexture {
@@ -1078,11 +1176,12 @@ const BILLBOARD_SPECIES_ORDER: readonly ForestSpeciesCode[] = [
 
 /**
  * Renders small PS1-style billboard sprites directly from the 8 near tree textures
- * (+ matching bark trunk for species with crownBaseFrac > 0), producing 3 distinct
- * asymmetrical variants per species so silhouettes & colors match near trees 1:1.
+ * (+ snowy/bare-frosted near textures in rows 8..15), producing 3 distinct asymmetrical
+ * variants per species so silhouettes & colors match near trees 1:1 in both summer and snow.
  */
 function buildBillboardAtlasFromNearTextures(
   nearTextures: Record<number, THREE.CanvasTexture>,
+  snowTextures: Record<number, THREE.CanvasTexture>,
 ): THREE.CanvasTexture {
   const atlasW = BILLBOARD_ATLAS_COLS * BILLBOARD_CELL_W;
   const atlasH = BILLBOARD_ATLAS_ROWS * BILLBOARD_CELL_H;
@@ -1090,26 +1189,30 @@ function buildBillboardAtlasFromNearTextures(
   const outImg = outCtx.createImageData(atlasW, atlasH);
   const dst = outImg.data;
 
-  for (let row = 0; row < BILLBOARD_SPECIES_ORDER.length; row++) {
-    const sp = BILLBOARD_SPECIES_ORDER[row];
-    const tex = nearTextures[sp];
-    const srcCanvas = tex.image as HTMLCanvasElement;
-    const sw = srcCanvas.width;
-    const sh = srcCanvas.height;
-    const srcData = srcCanvas.getContext('2d')!.getImageData(0, 0, sw, sh).data;
-    const crownBaseFrac = speciesCrownBaseFrac(sp);
-    const crownBottomNorm = 1 - crownBaseFrac; // normalized Y in [0..1] from top where crown ends
+  for (let pass = 0; pass < 2; pass++) {
+    const texMap = pass === 0 ? nearTextures : snowTextures;
+    const rowBase = pass === 0 ? 0 : BILLBOARD_SNOW_ROW_OFFSET;
+    for (let sIdx = 0; sIdx < BILLBOARD_SPECIES_ORDER.length; sIdx++) {
+      const row = rowBase + sIdx;
+      const sp = BILLBOARD_SPECIES_ORDER[sIdx];
+      const tex = texMap[sp];
+      const srcCanvas = tex.image as HTMLCanvasElement;
+      const sw = srcCanvas.width;
+      const sh = srcCanvas.height;
+      const srcData = srcCanvas.getContext('2d')!.getImageData(0, 0, sw, sh).data;
+      const crownBaseFrac = speciesCrownBaseFrac(sp);
+      const crownBottomNorm = 1 - crownBaseFrac; // normalized Y in [0..1] from top where crown ends
 
-    for (let col = 0; col < BILLBOARD_ATLAS_COLS; col++) {
-      const cellX0 = col * BILLBOARD_CELL_W;
-      const cellY0 = row * BILLBOARD_CELL_H;
-      const mirror = col === 1;
-      const xScale = col === 2 ? 0.90 : 1.0;
-      const yShift = col === 1 ? 0.025 : col === 2 ? -0.02 : 0.0;
-      const trunkHalfPx = sp === SPECIES_CONIFER ? 1.5 : 2.1;
+      for (let col = 0; col < BILLBOARD_ATLAS_COLS; col++) {
+        const cellX0 = col * BILLBOARD_CELL_W;
+        const cellY0 = row * BILLBOARD_CELL_H;
+        const mirror = col === 1;
+        const xScale = col === 2 ? 0.90 : 1.0;
+        const yShift = col === 1 ? 0.025 : col === 2 ? -0.02 : 0.0;
+        const trunkHalfPx = sp === SPECIES_CONIFER ? 1.5 : 2.1;
 
-      for (let py = 0; py < BILLBOARD_CELL_H; py++) {
-        // Keep 1 px side margin so linear/nearest edges stay pristine
+        for (let py = 0; py < BILLBOARD_CELL_H; py++) {
+          // Keep 1 px side margin so linear/nearest edges stay pristine
         const ny = py / (BILLBOARD_CELL_H - 1);
         const dstRow = cellY0 + py;
 
@@ -1190,6 +1293,7 @@ function buildBillboardAtlasFromNearTextures(
         }
       }
     }
+  }
   }
 
   outCtx.putImageData(outImg, 0, 0);
@@ -1421,6 +1525,543 @@ function buildLichenBoulderTexture(): THREE.CanvasTexture {
   return downsampleAlphaCutout(hi, out, out);
 }
 
+/** Pick crisp cool off-white snow cap color strictly below pure white (<= 212). */
+function pickSnowColor(roll: number): string {
+  if (roll > 0.72) return 'rgb(200,206,212)';
+  if (roll > 0.36) return 'rgb(174,186,200)';
+  return 'rgb(148,164,184)';
+}
+
+/** Snow-laden Carpathian spruce (dark evergreen undersides with crisp off-white snow caps). */
+function buildConiferSnowTexture(): THREE.CanvasTexture {
+  const outW = 128;
+  const outH = 256;
+  const { canvas: hi, ctx } = makeCanvas(outW * 4, outH * 4);
+  const w = hi.width;
+  const h = hi.height;
+  const cx = w * 0.5;
+  const tiers = 14;
+
+  for (let t = 0; t < tiers; t++) {
+    const frac = t / (tiers - 1);
+    const yBase = h * (0.08 + frac * 0.8);
+    const halfSpan = w * (0.07 + Math.pow(frac, 0.82) * 0.41);
+
+    // Dark evergreen underside shadow
+    ctx.fillStyle = t < 3 ? 'rgb(30,48,38)' : 'rgb(22,34,26)';
+    ctx.beginPath();
+    ctx.moveTo(cx, yBase - 46 - frac * 18);
+    ctx.lineTo(cx - halfSpan * 0.76, yBase + 26);
+    ctx.lineTo(cx + halfSpan * 0.76, yBase + 26);
+    ctx.closePath();
+    ctx.fill();
+
+    const branches = 18 + Math.floor(frac * 24);
+    for (let b = 0; b < branches; b++) {
+      const bf = b / Math.max(1, branches - 1);
+      const side = bf * 2 - 1;
+      const r1 = hash1D(t * 97 + b * 13, 4401);
+      const r2 = hash1D(t * 53 + b * 31, 4409);
+      const bx = cx + side * halfSpan * (0.14 + r1 * 0.88);
+      const by = yBase + Math.abs(side) * (10 + r2 * 24);
+      const darkGreen = r2 > 0.45 ? 'rgb(36,56,42)' : 'rgb(24,38,30)';
+      ctx.fillStyle = darkGreen;
+      ctx.beginPath();
+      ctx.moveTo(cx + side * halfSpan * 0.04, yBase - 28 - r2 * 14);
+      ctx.lineTo(bx + (r1 - 0.5) * 26, by + 26);
+      ctx.lineTo(bx - side * 24, by + 4 + r1 * 12);
+      ctx.closePath();
+      ctx.fill();
+
+      // Thick cool off-white snow cushion resting atop each drooping bough
+      if (r1 > 0.14 || frac < 0.45) {
+        ctx.fillStyle = pickSnowColor(hash1D(t * 29 + b * 17, 4423) + (1 - frac) * 0.15);
+        ctx.beginPath();
+        ctx.ellipse(
+          (cx + side * halfSpan * 0.08 + bx) * 0.5,
+          yBase - 12 + Math.abs(side) * (8 + r2 * 12),
+          Math.max(18, Math.abs(bx - cx) * 0.34 + 14),
+          14 + r2 * 12,
+          side * 0.28,
+          0,
+          Math.PI * 2,
+        );
+        ctx.fill();
+      }
+    }
+  }
+  return downsampleAlphaCutout(hi, outW, outH);
+}
+
+/** Bare frosted deciduous branching crown (zero summer leaves!). */
+function buildBareFrostedCrown(seed: number, birchStyle: boolean, autumnRemnants = false): THREE.CanvasTexture {
+  const out = 128;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  const cx = w * 0.5;
+  ctx.lineCap = 'round';
+
+  const barkMain = birchStyle ? 'rgb(168,166,162)' : 'rgb(74,66,58)';
+  const barkTwig = birchStyle ? 'rgb(122,120,118)' : 'rgb(62,56,50)';
+
+  // Central branching stem inside crown zone
+  ctx.strokeStyle = barkMain;
+  ctx.lineWidth = birchStyle ? 16 : 22;
+  ctx.beginPath();
+  ctx.moveTo(cx, h * 0.98);
+  ctx.lineTo(cx + (birchStyle ? 8 : -6), h * 0.48);
+  ctx.lineTo(cx + (birchStyle ? -10 : 8), h * 0.22);
+  ctx.stroke();
+
+  const limbs = birchStyle ? 14 : 18;
+  for (let i = 0; i < limbs; i++) {
+    const r1 = hash1D(i * 23, seed);
+    const r2 = hash1D(i * 41, seed + 7);
+    const r3 = hash1D(i * 61, seed + 13);
+    const side = i % 2 === 0 ? -1 : 1;
+    const y0 = h * (0.30 + r1 * 0.56);
+    const x0 = cx + side * 4;
+    const spread = birchStyle ? 0.24 : 0.34;
+    const x1 = cx + side * w * (0.10 + r2 * spread);
+    const y1 = y0 - h * (0.12 + r3 * 0.24);
+    const mx = (x0 + x1) * 0.5 + (r3 - 0.5) * 32;
+    const my = (y0 + y1) * 0.5 - 12;
+
+    ctx.strokeStyle = i % 3 === 0 ? barkMain : barkTwig;
+    ctx.lineWidth = 7 + (1 - r1) * 8;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.quadraticCurveTo(mx, my, x1, y1);
+    ctx.stroke();
+
+    // Frost/snow line resting on upper surface of limb
+    ctx.strokeStyle = pickSnowColor(r2);
+    ctx.lineWidth = 5 + r3 * 4;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0 - 6);
+    ctx.quadraticCurveTo(mx, my - 6, x1, y1 - 5);
+    ctx.stroke();
+
+    // Fine frosted sub-twigs
+    for (let k = 0; k < 3; k++) {
+      const tk = 0.4 + k * 0.24;
+      const sx = x0 + (x1 - x0) * tk;
+      const sy = y0 + (y1 - y0) * tk;
+      const tx = sx + side * (22 + hash1D(i * 97 + k * 19, seed + 29) * 44);
+      const ty = sy - (16 + hash1D(i * 71 + k * 31, seed + 37) * 42);
+      ctx.strokeStyle = barkTwig;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+
+      ctx.strokeStyle = pickSnowColor(0.3 + tk * 0.5);
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 3);
+      ctx.lineTo(tx, ty - 3);
+      ctx.stroke();
+
+      if (autumnRemnants && k === 2 && r1 > 0.65) {
+        ctx.fillStyle = 'rgb(112,72,34)';
+        ctx.beginPath();
+        ctx.ellipse(tx, ty + 4, 8, 5, r2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Bare frosted weeping willow curtains. */
+function buildWillowBareTexture(): THREE.CanvasTexture {
+  const out = 128;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  const cx = w * 0.5;
+  ctx.fillStyle = 'rgb(74,66,56)';
+  ctx.beginPath();
+  ctx.moveTo(cx - 22, h);
+  ctx.quadraticCurveTo(cx - 12, h * 0.6, cx - 6, h * 0.34);
+  ctx.lineTo(cx + 12, h * 0.34);
+  ctx.quadraticCurveTo(cx + 14, h * 0.6, cx + 22, h);
+  ctx.closePath();
+  ctx.fill();
+
+  for (let i = 0; i < 48; i++) {
+    const r1 = hash1D(i * 19, 4609);
+    const r2 = hash1D(i * 37, 4621);
+    const topX = w * (0.16 + r1 * 0.68);
+    const archDist = Math.abs(r1 - 0.5) * 2;
+    const topY = h * (0.14 + archDist * 0.22 + r2 * 0.08);
+    const len = h * (0.30 + (1 - archDist * 0.4) * 0.26 + r2 * 0.14);
+    const sway = (r1 - 0.5) * 26;
+    ctx.strokeStyle = i % 3 === 0 ? pickSnowColor(r2) : (r2 > 0.5 ? 'rgb(96,92,86)' : 'rgb(70,66,62)');
+    ctx.lineWidth = i % 3 === 0 ? 4.5 : 5.5;
+    ctx.beginPath();
+    ctx.moveTo(topX, topY);
+    ctx.quadraticCurveTo(topX + sway, topY + len * 0.5, topX + sway * 1.1, Math.min(h * 0.92, topY + len));
+    ctx.stroke();
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Half-buried snow-banked dwarf mountain pine (krummholz). */
+function buildDwarfPineSnowTexture(): THREE.CanvasTexture {
+  const out = 128;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  const minX = w * 0.08;
+  const maxX = w * 0.92;
+
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 7; i++) {
+    const t = i / 6;
+    const x0 = w * (0.40 + (t - 0.5) * 0.24);
+    const x1 = w * (0.18 + t * 0.64);
+    const y1 = h * (0.62 + hash1D(i * 37, 4903) * 0.20);
+    ctx.strokeStyle = 'rgb(64,54,44)';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(x0, h * 0.98);
+    ctx.quadraticCurveTo((x0 + x1) * 0.5, h * 0.84, x1, y1);
+    ctx.stroke();
+  }
+
+  // Dark evergreen needle tufts peeking out from beneath thick cool off-white snowdrifts
+  for (let p = 0; p < 18; p++) {
+    const r1 = hash1D(p * 23, 4901);
+    const r2 = hash1D(p * 41, 4907);
+    const arch = Math.sin(r1 * Math.PI);
+    const cx = Math.max(minX + w * 0.09, Math.min(maxX - w * 0.09, w * (0.16 + r1 * 0.68)));
+    const cy = h * (0.90 - r2 * (0.14 + arch * 0.34));
+    const rx = w * (0.09 + hash1D(p * 59, 4913) * 0.06);
+    const ry = h * (0.05 + hash1D(p * 71, 4919) * 0.04);
+
+    ctx.fillStyle = 'rgb(28,44,32)';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + ry * 0.30, rx * 0.94, ry * 0.85, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Heavy cool off-white snow pillow capping upper cushion
+    ctx.fillStyle = pickSnowColor(r2);
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - ry * 0.22, rx * 0.96, ry * 0.82, (r1 - 0.5) * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Snow bank piling up around bottom base (half-buried appearance)
+  ctx.fillStyle = 'rgb(184,194,204)';
+  ctx.beginPath();
+  ctx.ellipse(w * 0.5, h * 0.96, w * 0.42, h * 0.14, 0, Math.PI, Math.PI * 2);
+  ctx.closePath();
+  ctx.fill();
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Snow-laden tall pine with reddish bark and snow-capped upper spreading pads. */
+function buildPineSnowTexture(): THREE.CanvasTexture {
+  const outW = 112;
+  const outH = 224;
+  const { canvas: hi, ctx } = makeCanvas(outW * 4, outH * 4);
+  const w = hi.width;
+  const h = hi.height;
+  const cx = w * 0.5;
+  ctx.fillStyle = 'rgb(80,58,40)';
+  ctx.beginPath();
+  ctx.moveTo(cx - 18, h);
+  ctx.lineTo(cx - 8, h * 0.24);
+  ctx.lineTo(cx + 8, h * 0.24);
+  ctx.lineTo(cx + 18, h);
+  ctx.closePath();
+  ctx.fill();
+
+  const pads = [
+    { x: 0.5, y: 0.14, rx: 0.24, ry: 0.065 },
+    { x: 0.34, y: 0.26, rx: 0.22, ry: 0.06 },
+    { x: 0.66, y: 0.28, rx: 0.23, ry: 0.06 },
+    { x: 0.48, y: 0.36, rx: 0.34, ry: 0.075 },
+    { x: 0.28, y: 0.46, rx: 0.2, ry: 0.055 },
+    { x: 0.72, y: 0.44, rx: 0.2, ry: 0.055 },
+  ];
+  for (let p = 0; p < pads.length; p++) {
+    const pad = pads[p];
+    const px = pad.x * w;
+    const py = pad.y * h;
+    ctx.strokeStyle = 'rgb(64,46,32)';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(cx, py + 24);
+    ctx.lineTo(px, py + 4);
+    ctx.stroke();
+
+    for (let i = 0; i < 30; i++) {
+      const a = hash1D(p * 89 + i * 17, 4503) * Math.PI * 2;
+      const r = Math.sqrt(hash1D(p * 53 + i * 29, 4521));
+      const lx = px + Math.cos(a) * r * w * pad.rx;
+      const ly = py + Math.sin(a) * r * h * pad.ry;
+      ctx.fillStyle = ly > py ? 'rgb(30,46,34)' : pickSnowColor(hash1D(p * 37 + i * 43, 4539));
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, 24, 12, a * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  return downsampleAlphaCutout(hi, outW, outH);
+}
+
+/** Frosted dead snag with snow ridges along upper limbs. */
+function buildDeadTreeSnowTexture(): THREE.CanvasTexture {
+  const outW = 96;
+  const outH = 192;
+  const { canvas: hi, ctx } = makeCanvas(outW * 4, outH * 4);
+  const w = hi.width;
+  const h = hi.height;
+  const cx = w * 0.5;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgb(86,82,78)';
+  ctx.lineWidth = 24;
+  ctx.beginPath();
+  ctx.moveTo(cx - 4, h);
+  ctx.lineTo(cx + 8, h * 0.62);
+  ctx.lineTo(cx - 10, h * 0.34);
+  ctx.lineTo(cx + 4, h * 0.08);
+  ctx.stroke();
+
+  const limbs = [
+    [cx + 4, h * 0.72, cx + 92, h * 0.58, 12],
+    [cx + 2, h * 0.56, cx - 88, h * 0.42, 11],
+    [cx - 6, h * 0.44, cx + 82, h * 0.28, 10],
+    [cx - 8, h * 0.30, cx - 72, h * 0.16, 8],
+    [cx + 2, h * 0.22, cx + 54, h * 0.10, 7],
+    [cx + 46, h * 0.64, cx + 104, h * 0.48, 6],
+    [cx - 46, h * 0.49, cx - 96, h * 0.32, 6],
+  ];
+  for (let i = 0; i < limbs.length; i++) {
+    const [x0, y0, x1, y1, lw] = limbs[i];
+    ctx.strokeStyle = i % 2 === 0 ? 'rgb(96,92,86)' : 'rgb(70,68,64)';
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo((x0 + x1) * 0.5 + (i % 2 === 0 ? -12 : 12), (y0 + y1) * 0.5 + 8);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+
+    ctx.strokeStyle = pickSnowColor(i / limbs.length);
+    ctx.lineWidth = Math.max(4, lw * 0.65);
+    ctx.beginPath();
+    ctx.moveTo(x0, y0 - 6);
+    ctx.lineTo((x0 + x1) * 0.5 + (i % 2 === 0 ? -12 : 12), (y0 + y1) * 0.5 + 1);
+    ctx.lineTo(x1, y1 - 6);
+    ctx.stroke();
+  }
+  return downsampleAlphaCutout(hi, outW, outH);
+}
+
+/** Snowy woody bush with cool off-white snow pillows. */
+function buildSnowBushTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 42; i++) {
+    const r1 = hash1D(i * 17, 5101);
+    const r2 = hash1D(i * 31, 5109);
+    const x = w * (0.14 + r1 * 0.72);
+    const y = h * (0.42 + r2 * 0.50);
+    ctx.fillStyle = r2 > 0.55 ? 'rgb(52,58,42)' : 'rgb(66,58,48)';
+    ctx.beginPath();
+    ctx.ellipse(x, y, 16 + r1 * 10, 10 + r2 * 8, r1 * Math.PI, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (let i = 0; i < 36; i++) {
+    const r1 = hash1D(i * 29, 5121);
+    const r2 = hash1D(i * 47, 5147);
+    const x = w * (0.16 + r1 * 0.68);
+    const y = h * (0.36 + r2 * 0.42);
+    ctx.fillStyle = pickSnowColor(hash1D(i * 61, 5153));
+    ctx.beginPath();
+    ctx.ellipse(x, y, 18 + r1 * 12, 10 + r2 * 7, (r1 - 0.5) * 0.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Frosted dry golden-brown winter grass tuft. */
+function buildFrostedGrassTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 28; i++) {
+    const r1 = hash1D(i * 19, 5209);
+    const r2 = hash1D(i * 37, 5227);
+    const x0 = w * (0.14 + r1 * 0.72);
+    const lean = (r2 - 0.5) * w * 0.48;
+    const tipY = h * (0.20 + Math.abs(r2 - 0.5) * 0.62);
+    ctx.fillStyle = r1 > 0.65 ? 'rgb(138,130,96)' : r1 > 0.3 ? 'rgb(108,100,72)' : 'rgb(84,82,66)';
+    ctx.beginPath();
+    ctx.moveTo(x0 - 8, h);
+    ctx.quadraticCurveTo(x0 + lean * 0.35, h * 0.58, x0 + lean, tipY);
+    ctx.quadraticCurveTo(x0 + lean * 0.35 + 7, h * 0.62, x0 + 8, h);
+    ctx.closePath();
+    ctx.fill();
+    // Thin rime-frost tip
+    if (r2 > 0.42) {
+      ctx.fillStyle = pickSnowColor(r1);
+      ctx.beginPath();
+      ctx.ellipse(x0 + lean, tipY + 4, 6, 9, lean * 0.008, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Tall frozen winter grass stalks with frost-rimmed seed heads. */
+function buildFrozenSeedHeadTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 14; i++) {
+    const r1 = hash1D(i * 23, 5303);
+    const r2 = hash1D(i * 41, 5323);
+    const x0 = w * (0.16 + r1 * 0.68);
+    const tx = x0 + (r2 - 0.5) * 34;
+    const ty = h * (0.12 + r2 * 0.34);
+    ctx.strokeStyle = i % 2 === 0 ? 'rgb(112,102,78)' : 'rgb(92,86,70)';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(x0, h);
+    ctx.quadraticCurveTo((x0 + tx) * 0.5, h * 0.54, tx, ty);
+    ctx.stroke();
+
+    // Plump frosted seed plume at stalk tip
+    ctx.fillStyle = i % 3 === 0 ? 'rgb(168,158,136)' : pickSnowColor(r1);
+    ctx.beginPath();
+    ctx.ellipse(tx, ty + 8, 9, 16, (r2 - 0.5) * 0.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Hardy pale off-white alpine snow-flowers (edelweiss-like muted white-silver tufts). */
+function buildHardyWhiteFlowerTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 14; i++) {
+    const r1 = hash1D(i * 19, 5407);
+    const r2 = hash1D(i * 37, 5413);
+    const x0 = w * (0.18 + r1 * 0.64);
+    const lean = (r2 - 0.5) * 32;
+    ctx.strokeStyle = 'rgb(88,100,82)';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(x0, h);
+    ctx.lineTo(x0 + lean, h * (0.48 + r2 * 0.24));
+    ctx.stroke();
+  }
+  // Sparse woolly off-white star blossoms
+  for (let i = 0; i < 6; i++) {
+    const fx = w * (0.22 + hash1D(i * 29, 5431) * 0.56);
+    const fy = h * (0.36 + hash1D(i * 43, 5441) * 0.28);
+    ctx.strokeStyle = 'rgb(82,92,78)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(fx, h);
+    ctx.lineTo(fx, fy);
+    ctx.stroke();
+    ctx.fillStyle = 'rgb(198,202,206)';
+    for (let p = 0; p < 7; p++) {
+      const a = (p / 7) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.ellipse(fx + Math.cos(a) * 10, fy + Math.sin(a) * 8, 9, 4.5, a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = 'rgb(168,158,104)';
+    ctx.beginPath();
+    ctx.arc(fx, fy, 6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Snow-capped weathered alpine boulder/stone. */
+function buildSnowStoneTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  ctx.fillStyle = 'rgb(78,80,82)';
+  ctx.beginPath();
+  ctx.moveTo(w * 0.08, h * 0.98);
+  ctx.lineTo(w * 0.14, h * 0.58);
+  ctx.lineTo(w * 0.36, h * 0.34);
+  ctx.lineTo(w * 0.68, h * 0.38);
+  ctx.lineTo(w * 0.88, h * 0.62);
+  ctx.lineTo(w * 0.92, h * 0.98);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = 'rgb(56,60,64)';
+  ctx.beginPath();
+  ctx.moveTo(w * 0.58, h * 0.37);
+  ctx.lineTo(w * 0.88, h * 0.62);
+  ctx.lineTo(w * 0.92, h * 0.98);
+  ctx.lineTo(w * 0.48, h * 0.98);
+  ctx.lineTo(w * 0.44, h * 0.64);
+  ctx.closePath();
+  ctx.fill();
+
+  // Thick cool off-white snow cap crowning the stone
+  ctx.fillStyle = 'rgb(194,200,208)';
+  ctx.beginPath();
+  ctx.moveTo(w * 0.16, h * 0.60);
+  ctx.lineTo(w * 0.34, h * 0.32);
+  ctx.lineTo(w * 0.68, h * 0.35);
+  ctx.lineTo(w * 0.84, h * 0.56);
+  ctx.quadraticCurveTo(w * 0.66, h * 0.50, w * 0.52, h * 0.58);
+  ctx.quadraticCurveTo(w * 0.34, h * 0.48, w * 0.16, h * 0.60);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = 'rgb(154,170,190)';
+  ctx.beginPath();
+  ctx.ellipse(w * 0.66, h * 0.48, w * 0.14, h * 0.06, 0.25, 0, Math.PI * 2);
+  ctx.fill();
+  return downsampleAlphaCutout(hi, out, out);
+}
+
+/** Half-buried snow-dusted Carpathian juniper cushion shrub. */
+function buildSnowJuniperTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 52; i++) {
+    const rx = hash1D(i * 23, 5527);
+    const ry = hash1D(i * 37, 5529);
+    const spread = 1 - Math.abs(rx - 0.5) * 1.45;
+    const x = w * (0.08 + rx * 0.84);
+    const y = h * (0.94 - ry * (0.34 + Math.max(0, spread) * 0.24));
+    ctx.fillStyle = ry > 0.46 ? pickSnowColor(rx) : 'rgb(34,50,38)';
+    ctx.beginPath();
+    ctx.ellipse(x, y, 16 + rx * 10, 7 + ry * 5, (rx - 0.5) * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = 'rgb(184,194,204)';
+  ctx.beginPath();
+  ctx.ellipse(w * 0.5, h * 0.96, w * 0.42, h * 0.14, 0, Math.PI, Math.PI * 2);
+  ctx.closePath();
+  ctx.fill();
+  return downsampleAlphaCutout(hi, out, out);
+}
+
 export function createFoliageTextures(): FoliageTextureSet {
   const conifer = buildConiferTexture();
   const broadleaf = buildLeafCrown(128, 1701, false);
@@ -1430,6 +2071,16 @@ export function createFoliageTextures(): FoliageTextureSet {
   const willow = buildWillowTexture();
   const autumnBroadleaf = buildAutumnBroadleafTexture();
   const deadTree = buildDeadTreeTexture();
+
+  const coniferSnow = buildConiferSnowTexture();
+  const broadleafBare = buildBareFrostedCrown(4701, false, false);
+  const birchBare = buildBareFrostedCrown(4801, true, false);
+  const dwarfPineSnow = buildDwarfPineSnowTexture();
+  const pineSnow = buildPineSnowTexture();
+  const willowBare = buildWillowBareTexture();
+  const autumnBare = buildBareFrostedCrown(4751, false, true);
+  const deadTreeSnow = buildDeadTreeSnowTexture();
+
   const bush = buildBushTexture();
   const fern = buildFernTexture();
   const grassTuft = buildGrassTuftTexture();
@@ -1446,19 +2097,39 @@ export function createFoliageTextures(): FoliageTextureSet {
   const blueberry = buildBlueberryTexture();
   const alpineMoss = buildAlpineMossTexture();
   const lichenBoulder = buildLichenBoulderTexture();
+
+  const snowBush = buildSnowBushTexture();
+  const frostedGrass = buildFrostedGrassTexture();
+  const frozenSeedHead = buildFrozenSeedHeadTexture();
+  const hardyWhiteFlower = buildHardyWhiteFlowerTexture();
+  const snowStone = buildSnowStoneTexture();
+  const snowJuniper = buildSnowJuniperTexture();
+
   const coniferClump = buildClumpTexture('conifer');
   const broadleafClump = buildClumpTexture('broadleaf');
   const mixedClump = buildClumpTexture('mixed');
-  const billboardAtlas = buildBillboardAtlasFromNearTextures({
-    [SPECIES_CONIFER]: conifer,
-    [SPECIES_BROADLEAF]: broadleaf,
-    [SPECIES_BIRCH]: birch,
-    [SPECIES_DWARF_PINE]: dwarfPine,
-    [SPECIES_PINE]: pine,
-    [SPECIES_WILLOW]: willow,
-    [SPECIES_AUTUMN_BROADLEAF]: autumnBroadleaf,
-    [SPECIES_DEAD_TREE]: deadTree,
-  });
+  const billboardAtlas = buildBillboardAtlasFromNearTextures(
+    {
+      [SPECIES_CONIFER]: conifer,
+      [SPECIES_BROADLEAF]: broadleaf,
+      [SPECIES_BIRCH]: birch,
+      [SPECIES_DWARF_PINE]: dwarfPine,
+      [SPECIES_PINE]: pine,
+      [SPECIES_WILLOW]: willow,
+      [SPECIES_AUTUMN_BROADLEAF]: autumnBroadleaf,
+      [SPECIES_DEAD_TREE]: deadTree,
+    },
+    {
+      [SPECIES_CONIFER]: coniferSnow,
+      [SPECIES_BROADLEAF]: broadleafBare,
+      [SPECIES_BIRCH]: birchBare,
+      [SPECIES_DWARF_PINE]: dwarfPineSnow,
+      [SPECIES_PINE]: pineSnow,
+      [SPECIES_WILLOW]: willowBare,
+      [SPECIES_AUTUMN_BROADLEAF]: autumnBare,
+      [SPECIES_DEAD_TREE]: deadTreeSnow,
+    },
+  );
   const impostorAtlas = buildImpostorAtlasTexture();
   return {
     conifer,
@@ -1469,6 +2140,14 @@ export function createFoliageTextures(): FoliageTextureSet {
     willow,
     autumnBroadleaf,
     deadTree,
+    coniferSnow,
+    broadleafBare,
+    birchBare,
+    dwarfPineSnow,
+    pineSnow,
+    willowBare,
+    autumnBare,
+    deadTreeSnow,
     bush,
     fern,
     grassTuft,
@@ -1485,6 +2164,12 @@ export function createFoliageTextures(): FoliageTextureSet {
     blueberry,
     alpineMoss,
     lichenBoulder,
+    snowBush,
+    frostedGrass,
+    frozenSeedHead,
+    hardyWhiteFlower,
+    snowStone,
+    snowJuniper,
     coniferClump,
     broadleafClump,
     mixedClump,
@@ -1499,6 +2184,14 @@ export function createFoliageTextures(): FoliageTextureSet {
       willow.dispose();
       autumnBroadleaf.dispose();
       deadTree.dispose();
+      coniferSnow.dispose();
+      broadleafBare.dispose();
+      birchBare.dispose();
+      dwarfPineSnow.dispose();
+      pineSnow.dispose();
+      willowBare.dispose();
+      autumnBare.dispose();
+      deadTreeSnow.dispose();
       bush.dispose();
       fern.dispose();
       grassTuft.dispose();
@@ -1515,6 +2208,12 @@ export function createFoliageTextures(): FoliageTextureSet {
       blueberry.dispose();
       alpineMoss.dispose();
       lichenBoulder.dispose();
+      snowBush.dispose();
+      frostedGrass.dispose();
+      frozenSeedHead.dispose();
+      hardyWhiteFlower.dispose();
+      snowStone.dispose();
+      snowJuniper.dispose();
       coniferClump.dispose();
       broadleafClump.dispose();
       mixedClump.dispose();

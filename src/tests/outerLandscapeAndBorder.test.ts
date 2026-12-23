@@ -301,11 +301,11 @@ describe('outer landscape builder & persistence', () => {
       maxElev: data.maxElev,
     };
 
-    expect(MAP_DATA_VERSION).toBe(10);
+    expect(MAP_DATA_VERSION).toBe(11);
     const json = JSON.stringify(serializeMapPayload(meta, data));
     const parsed = deserializeMapPayload(json);
 
-    expect(parsed.importedVersion).toBe(10);
+    expect(parsed.importedVersion).toBe(11);
     expect(parsed.data.outerLandscape).toBeDefined();
     expect(parsed.data.outerLandscape!.extentM).toBe(OUTER_EXTENT_M);
     expect(parsed.data.outerLandscape!.gridSize).toBe(OUTER_GRID_SIZE);
@@ -466,13 +466,42 @@ function makeMockFoliage(): FoliageTextureSet {
     willow: tex(),
     autumnBroadleaf: tex(),
     deadTree: tex(),
-    shrub: tex(),
+    coniferSnow: tex(),
+    broadleafBare: tex(),
+    birchBare: tex(),
+    dwarfPineSnow: tex(),
+    pineSnow: tex(),
+    willowBare: tex(),
+    autumnBare: tex(),
+    deadTreeSnow: tex(),
+    bush: tex(),
     fern: tex(),
-    grass: tex(),
-    flower: tex(),
+    grassTuft: tex(),
+    tallGrass: tex(),
     wildflower: tex(),
+    wildflowerCool: tex(),
+    dryTuft: tex(),
+    stone: tex(),
+    mushroom: tex(),
+    shoreReed: tex(),
+    sedge: tex(),
+    juniper: tex(),
+    heather: tex(),
+    blueberry: tex(),
+    alpineMoss: tex(),
+    lichenBoulder: tex(),
+    snowBush: tex(),
+    frostedGrass: tex(),
+    frozenSeedHead: tex(),
+    hardyWhiteFlower: tex(),
+    snowStone: tex(),
+    snowJuniper: tex(),
+    coniferClump: tex(),
+    broadleafClump: tex(),
+    mixedClump: tex(),
     billboardAtlas: tex(),
     impostorAtlas: tex(),
+    dispose: () => {},
   } as unknown as FoliageTextureSet;
 }
 

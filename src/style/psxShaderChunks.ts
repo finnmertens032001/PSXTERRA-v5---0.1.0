@@ -28,6 +28,9 @@ export interface PsxSharedUniforms {
   uGladeGolden: THREE.IUniform<number>;
   uGladeCount: THREE.IUniform<number>;
   uGladeCenters: THREE.IUniform<THREE.Vector4[]>;
+  uSnowEnabled: THREE.IUniform<number>;
+  uSnowLineM: THREE.IUniform<number>;
+  uSnowSeed: THREE.IUniform<number>;
 }
 
 export function createPsxSharedUniforms(
@@ -69,6 +72,9 @@ export function createPsxSharedUniforms(
         new THREE.Vector4(0, 0, 1, 0),
       ],
     },
+    uSnowEnabled: { value: 0 },
+    uSnowLineM: { value: 1800 },
+    uSnowSeed: { value: 0 },
   };
 }
 

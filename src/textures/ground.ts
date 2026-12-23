@@ -49,10 +49,15 @@ function buildGrimeOverlay(size = 128): THREE.CanvasTexture {
 
 function buildBiomeGround(biome: GroundBiomeId, size = 128): THREE.CanvasTexture {
   const preset = GROUND_BIOME_PRESETS[biome];
-  const palette = preset.useStonePalette ? STONE_PALETTE : EARTHY_TERRAIN_PALETTE;
   const { canvas, ctx } = makeCanvas(size, size);
   const img = ctx.createImageData(size, size);
   fillGroundBiomeBuffer(img.data, size, biome);
+  if (biome === 'snow') {
+    // Preserve cool off-white, faint blue shadow recesses, wind ripples, pebbles & glint pixels
+    ctx.putImageData(img, 0, 0);
+    return makeNearestTexture(canvas, true, true);
+  }
+  const palette = preset.useStonePalette ? STONE_PALETTE : EARTHY_TERRAIN_PALETTE;
   applyGrime(img.data, size, size, preset.seed + 71, 0.3);
   ctx.putImageData(img, 0, 0);
   return finalizePixelTexture(canvas, ctx, palette, 0.45, 42, true);

@@ -349,6 +349,9 @@ interface OuterTreeUniforms {
   uBillboardEnd: THREE.IUniform<number>;
   uFadeHalf: THREE.IUniform<number>;
   uViewEnd: THREE.IUniform<number>;
+  uSnowEnabled: THREE.IUniform<number>;
+  uSnowLineM: THREE.IUniform<number>;
+  uSnowSeed: THREE.IUniform<number>;
 }
 
 function makeOuterBillboardMaterial(
@@ -364,7 +367,7 @@ function makeOuterBillboardMaterial(
     side: THREE.DoubleSide,
     fog: true,
   });
-  mat.customProgramCacheKey = () => `psx-outer-tree-v2-${kind}`;
+  mat.customProgramCacheKey = () => `psx-outer-tree-v3-${kind}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uCameraPos = u.uCameraPos;
     shader.uniforms.uSunDir = u.uSunDir;
@@ -372,6 +375,9 @@ function makeOuterBillboardMaterial(
     shader.uniforms.uBillboardEnd = u.uBillboardEnd;
     shader.uniforms.uFadeHalf = u.uFadeHalf;
     shader.uniforms.uViewEnd = u.uViewEnd;
+    shader.uniforms.uSnowEnabled = u.uSnowEnabled;
+    shader.uniforms.uSnowLineM = u.uSnowLineM;
+    shader.uniforms.uSnowSeed = u.uSnowSeed;
 
     const bbAtlasW = BILLBOARD_ATLAS_COLS * BILLBOARD_CELL_W;
     const bbAtlasH = BILLBOARD_ATLAS_ROWS * BILLBOARD_CELL_H;
@@ -410,8 +416,12 @@ function makeOuterBillboardMaterial(
         uniform float uBillboardEnd;
         uniform float uFadeHalf;
         uniform float uViewEnd;
+        uniform float uSnowEnabled;
+        uniform float uSnowLineM;
+        uniform float uSnowSeed;
         attribute vec4 aTreeInfo;
         varying vec4 vTreeInfo;
+        varying float vSnowFrost;
         varying vec2 vQuadUv;
         varying vec3 vOuterTreeWorldPos;
         varying vec3 vWorldRight;
@@ -445,11 +455,24 @@ function makeOuterBillboardMaterial(
           vWorldRight = vec3(right.x, 0.0, right.y);
           vRightView = normalize((viewMatrix * vec4(vWorldRight, 0.0)).xyz);
           vUpView = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+          if (uSnowEnabled > 0.5) {
+            float ss = uSnowSeed * 0.0173;
+            float swX = instAnchor.x + sin(instAnchor.z * 0.0016 + ss) * 130.0;
+            float swZ = instAnchor.z + cos(instAnchor.x * 0.0016 - ss * 0.7) * 130.0;
+            float sM = sin(swX * 0.0028 + cos(swZ * 0.0025 + ss)) * cos(swZ * 0.0030 - sin(swX * 0.0021)) * 0.5 + 0.5;
+            float sD = sin(instAnchor.x * 0.011 - ss * 1.3) * cos(instAnchor.z * 0.011 + ss * 0.9) * 0.5 + 0.5;
+            float sWave = ((sM - 0.5) * 1.7 + (sD - 0.5) * 0.7) * 95.0;
+            float rawT = clamp((instAnchor.y - (uSnowLineM + sWave)) / 300.0, 0.0, 1.35);
+            vSnowFrost = smoothstep(0.05, 0.78, clamp(rawT + 0.07, 0.0, 1.0));
+          } else {
+            vSnowFrost = 0.0;
+          }
         #else
           vOuterTreeWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
           vWorldRight = vec3(1.0, 0.0, 0.0);
           vRightView = vec3(1.0, 0.0, 0.0);
           vUpView = vec3(0.0, 1.0, 0.0);
+          vSnowFrost = 0.0;
         #endif`,
       )
       .replace(
@@ -501,7 +524,9 @@ function makeOuterBillboardMaterial(
         uniform float uBillboardEnd;
         uniform float uFadeHalf;
         uniform float uViewEnd;
+        uniform float uSnowEnabled;
         varying vec4 vTreeInfo;
+        varying float vSnowFrost;
         varying vec2 vQuadUv;
         varying vec3 vOuterTreeWorldPos;
         varying vec3 vWorldRight;
@@ -509,6 +534,32 @@ function makeOuterBillboardMaterial(
         varying vec3 vUpView;
         ${BAYER_OUTER_GLSL}
         ${OUTER_VARIATION_GLSL}`,
+      )
+      .replace(
+        '#include <map_fragment>',
+        `#ifdef USE_MAP
+          vec4 baseTex = texture2D( map, vMapUv );
+          if (uSnowEnabled > 0.5 && vSnowFrost > 0.02) {
+            vec4 snowTex = texture2D( map, vec2(vMapUv.x, vMapUv.y - 0.5) );
+            ${
+              isClump
+                ? `float snMix = smoothstep(0.02, 0.78, vSnowFrost);
+                   diffuseColor *= vec4(mix(baseTex.rgb, snowTex.rgb, snMix), mix(baseTex.a, max(baseTex.a, snowTex.a), snMix));`
+                : `float bbRow = vTreeInfo.y;
+                   bool isDecRow = (bbRow > 0.5 && bbRow < 2.5) || (bbRow > 4.5 && bbRow < 6.5);
+                   if (isDecRow) {
+                     float swapB = bayer4ThresholdOuter(gl_FragCoord.xy);
+                     float leafKeep = 1.0 - smoothstep(0.18, 0.72, vSnowFrost);
+                     diffuseColor *= (swapB < leafKeep) ? baseTex : snowTex;
+                   } else {
+                     float snMix = smoothstep(0.02, 0.78, vSnowFrost);
+                     diffuseColor *= vec4(mix(baseTex.rgb, snowTex.rgb, snMix), mix(baseTex.a, max(baseTex.a, snowTex.a), snMix));
+                   }`
+            }
+          } else {
+            diffuseColor *= baseTex;
+          }
+        #endif`,
       )
       .replace(
         '#include <alphatest_fragment>',
@@ -581,6 +632,9 @@ export class OuterLandscapeRenderer {
     uBillboardEnd: { value: Math.max(OUTER_MIN_CLUMP_DIST_M, TREE_TIER_BILLBOARD_END_M) },
     uFadeHalf: { value: TREE_FADE_HALF_M },
     uViewEnd: { value: 6600 },
+    uSnowEnabled: { value: 0 },
+    uSnowLineM: { value: 1800 },
+    uSnowSeed: { value: 0 },
   };
 
   // Far (> 500 m) clump impostors — single camera-facing quads (no crossed-quad vertical seam)
@@ -614,6 +668,9 @@ export class OuterLandscapeRenderer {
   constructor(scene: THREE.Scene, shared: PsxSharedUniforms, foliage: FoliageTextureSet) {
     this.shared = shared;
     this.foliage = foliage;
+    this.treeUniforms.uSnowEnabled = shared.uSnowEnabled;
+    this.treeUniforms.uSnowLineM = shared.uSnowLineM;
+    this.treeUniforms.uSnowSeed = shared.uSnowSeed;
     this.group.name = 'outer-landscape';
     scene.add(this.group);
   }

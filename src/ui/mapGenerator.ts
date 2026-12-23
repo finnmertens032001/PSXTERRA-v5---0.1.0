@@ -27,7 +27,8 @@ import {
   type UserWaterEdit,
 } from '../terrain/mapTypes';
 import type { MapWorkerRequest, MapWorkerResponse } from '../terrain/mapWorker';
-import { estimateTreeLineM } from '../world/biomeEcology';
+import { computeBiomeSeed, estimateTreeLineM } from '../world/biomeEcology';
+import { resolveMapSnowConfig, type SnowMode } from '../world/snowZones';
 import { MapEditor2D, type MapEditorTool, type MapViewMode } from './mapEditor2d';
 import { Preview3D } from './preview3d';
 
@@ -70,6 +71,8 @@ export class MapGeneratorScreen {
   private readonly autoRiversToggle: HTMLInputElement;
   private readonly matchWidthChk: HTMLInputElement;
   private readonly riverCtrls: SliderControl[] = [];
+  private readonly snowModeButtons = new Map<SnowMode, HTMLButtonElement>();
+  private readonly snowCtrl: SliderControl;
   private readonly startBtn: HTMLButtonElement;
   private readonly saveBtn: HTMLButtonElement;
 
@@ -256,9 +259,10 @@ export class MapGeneratorScreen {
         : 'cursor-pointer border border-[#4f483b] bg-[#221f19] px-2 py-1 text-[10px] uppercase tracking-wider text-[#c7bfa8] hover:bg-[#312c22]';
       this.editor2d?.setViewMode(this.viewMode);
       const treeLineM = estimateTreeLineM(this.currentLat);
+      const snowCfg = this.getSnowPreviewConfig();
       this.preview?.setViewMode(this.viewMode, this.currentLat, treeLineM);
       if (this.lastPreview) {
-        this.editor2d?.setBiomePreview(this.lastPreview, this.currentLat, treeLineM);
+        this.editor2d?.setBiomePreview(this.lastPreview, this.currentLat, treeLineM, snowCfg);
       }
     });
 
@@ -488,6 +492,56 @@ export class MapGeneratorScreen {
       this.requestLivePreview();
       return v <= 0.02 ? 'OFF' : `${v.toFixed(2)}×`;
     });
+
+    // Snow section (Auto / Off / Custom + altitude slider, live 2D & 3D preview)
+    const snowHeadRow = document.createElement('div');
+    snowHeadRow.className = 'mt-1 flex items-center justify-between border-t border-[#3b362b] pt-2';
+    const snowTitle = document.createElement('span');
+    snowTitle.className = 'text-[10px] font-bold uppercase tracking-widest text-[#b9d2eb]';
+    snowTitle.textContent = 'Snow';
+    const snowSeg = document.createElement('div');
+    snowSeg.className = 'flex items-center gap-0.5';
+    for (const mode of ['auto', 'off', 'custom'] as SnowMode[]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = mode === 'auto' ? 'Auto' : mode === 'off' ? 'Off' : 'Custom';
+      b.className = 'cursor-pointer border px-1.5 py-0.5 text-[9px] uppercase tracking-wider';
+      b.addEventListener('click', () => {
+        this.sliders.snowMode = mode;
+        this.syncSnowControls();
+        this.refreshSnowPreview();
+      });
+      this.snowModeButtons.set(mode, b);
+      snowSeg.appendChild(b);
+    }
+    snowHeadRow.append(snowTitle, snowSeg);
+    scrollWrap.appendChild(snowHeadRow);
+
+    const snowGroup = document.createElement('label');
+    snowGroup.className = 'flex flex-col gap-1';
+    const snowSliderHead = document.createElement('div');
+    snowSliderHead.className = 'flex items-center justify-between text-[10px] uppercase tracking-wider text-[#c7bfa8]';
+    const snowLbl = document.createElement('span');
+    snowLbl.textContent = 'Snow Line';
+    const snowVal = document.createElement('span');
+    snowVal.className = 'font-mono text-[#e8be78] tabular-nums';
+    snowSliderHead.append(snowLbl, snowVal);
+    const snowInput = document.createElement('input');
+    snowInput.type = 'range';
+    snowInput.min = '0';
+    snowInput.max = '4500';
+    snowInput.step = '25';
+    snowInput.value = String(this.sliders.snowLineM);
+    snowInput.className = 'w-full cursor-pointer accent-[#8cb8e0] disabled:opacity-40';
+    snowInput.addEventListener('input', () => {
+      this.sliders.snowLineM = Number(snowInput.value);
+      this.syncSnowControls();
+      this.refreshSnowPreview();
+    });
+    snowGroup.append(snowSliderHead, snowInput);
+    scrollWrap.appendChild(snowGroup);
+    this.snowCtrl = { input: snowInput, valEl: snowVal };
+    this.syncSnowControls();
 
     right.appendChild(scrollWrap);
 
@@ -1026,8 +1080,9 @@ export class MapGeneratorScreen {
           this.previewTimingEl.textContent = `${msg.preview.rivers.length} rivers · ${msg.preview.lakes.length} lakes · ${elapsedMs}ms`;
           this.previewTimingEl.classList.remove('hidden');
           const treeLineM = estimateTreeLineM(this.currentLat);
-          this.preview?.applyPreviewData(msg.preview, this.currentLat, treeLineM);
-          this.editor2d?.setBiomePreview(msg.preview, this.currentLat, treeLineM);
+          const snowCfg = this.getSnowPreviewConfig();
+          this.preview?.applyPreviewData(msg.preview, this.currentLat, treeLineM, snowCfg);
+          this.editor2d?.setBiomePreview(msg.preview, this.currentLat, treeLineM, snowCfg);
           this.editor2d?.setComputedWater(msg.preview.rivers, msg.preview.lakes ?? [], this.editMetas);
           const active = document.activeElement as HTMLInputElement | null;
           const draggingInspectorSlider =
@@ -1231,10 +1286,12 @@ export class MapGeneratorScreen {
       this.sizeCtrl.valEl.textContent = `${this.mapSizeKm}×${this.mapSizeKm} km`;
       this.emptyHint.classList.add('hidden');
       const treeLineM = estimateTreeLineM(this.currentLat);
-      this.preview?.applyPreviewData(res.preview, this.currentLat, treeLineM);
+      this.syncSnowControls();
+      const snowCfg = this.getSnowPreviewConfig();
+      this.preview?.applyPreviewData(res.preview, this.currentLat, treeLineM, snowCfg);
       this.preview?.setSelectedWater(this.selectedEditIds, this.selectedAutoRiverIds);
       if (this.coarseRelief) this.editor2d?.setRelief(this.coarseRelief, this.mapSizeKm * 1000);
-      this.editor2d?.setBiomePreview(res.preview, this.currentLat, treeLineM);
+      this.editor2d?.setBiomePreview(res.preview, this.currentLat, treeLineM, snowCfg);
       this.editor2d?.setState(this.waterEdits, this.selectedEditIds, this.selectedAutoRiverIds);
       this.editor2d?.setComputedWater(res.preview.rivers, res.preview.lakes ?? [], this.editMetas);
       this.setTool('select');
@@ -1365,12 +1422,48 @@ export class MapGeneratorScreen {
     this.setProgress(false);
   }
 
+  private getSnowPreviewConfig(): { enabled: boolean; baseSnowLineM: number; seed: number } {
+    const treeLineM = estimateTreeLineM(this.currentLat);
+    const resolved = resolveMapSnowConfig(this.sliders, this.currentLat, treeLineM);
+    const seed = computeBiomeSeed(this.currentLat, this.currentLon);
+    return { enabled: resolved.enabled, baseSnowLineM: resolved.baseSnowLineM, seed };
+  }
+
+  private syncSnowControls(): void {
+    const mode = this.sliders.snowMode;
+    for (const [m, b] of this.snowModeButtons) {
+      const active = m === mode;
+      b.className = active
+        ? 'cursor-pointer border border-[#8cb8e0] bg-[#1a2936] px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#cfe5fb]'
+        : 'cursor-pointer border border-[#4f483b] bg-[#221f19] px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-[#c7bfa8] hover:bg-[#312c22]';
+    }
+    const cfg = this.getSnowPreviewConfig();
+    this.snowCtrl.input.disabled = mode !== 'custom';
+    if (mode === 'off') {
+      this.snowCtrl.valEl.textContent = 'OFF';
+    } else if (mode === 'auto') {
+      this.snowCtrl.valEl.textContent = `AUTO ${Math.round(cfg.baseSnowLineM)} m`;
+      this.snowCtrl.input.value = String(Math.round(Math.min(4500, Math.max(0, cfg.baseSnowLineM))));
+    } else {
+      this.snowCtrl.valEl.textContent = `${Math.round(this.sliders.snowLineM)} m`;
+    }
+  }
+
+  private refreshSnowPreview(): void {
+    if (!this.areaReady) return;
+    const cfg = this.getSnowPreviewConfig();
+    this.preview?.setSnowConfig(cfg);
+    this.editor2d?.setSnowConfig(cfg);
+  }
+
   show(): void {
     this.el.classList.remove('hidden');
     const treeLineM = estimateTreeLineM(this.currentLat);
+    const snowCfg = this.getSnowPreviewConfig();
+    this.syncSnowControls();
     if (!this.preview) {
       this.preview = new Preview3D(this.previewHost);
-      if (this.lastPreview) this.preview.applyPreviewData(this.lastPreview, this.currentLat, treeLineM);
+      if (this.lastPreview) this.preview.applyPreviewData(this.lastPreview, this.currentLat, treeLineM, snowCfg);
       else if (this.areaReady) this.requestLivePreview();
       if (this.lastBakedPreview) {
         this.preview.setBakedTrees(
@@ -1399,7 +1492,7 @@ export class MapGeneratorScreen {
       this.editor2d.setState(this.waterEdits, this.selectedEditIds, this.selectedAutoRiverIds);
       this.preview?.setSelectedWater(this.selectedEditIds, this.selectedAutoRiverIds);
       if (this.lastPreview) {
-        this.editor2d.setBiomePreview(this.lastPreview, this.currentLat, treeLineM);
+        this.editor2d.setBiomePreview(this.lastPreview, this.currentLat, treeLineM, snowCfg);
         this.editor2d.setComputedWater(this.lastPreview.rivers, this.lastPreview.lakes ?? [], this.editMetas);
       }
     }

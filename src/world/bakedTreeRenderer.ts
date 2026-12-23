@@ -60,6 +60,7 @@ import {
 import { MAX_ACTIVE_GLADES, type SunnyGladeSite } from './sunnyGlade';
 import type { TrunkCollider } from './vegetation';
 import type { WeatherState } from './weather';
+import { evaluateSnowAt } from './snowZones';
 
 const BAYER_GLSL = `
 float bayer4ThresholdBaked(vec2 fragCoord) {
@@ -136,6 +137,7 @@ interface BakedUniforms {
   uGladeGolden: THREE.IUniform<number>;
   uGladeCount: THREE.IUniform<number>;
   uGladeCenters: THREE.IUniform<THREE.Vector4[]>;
+  uSnowEnabled: THREE.IUniform<number>;
 }
 
 interface MatrixBucket {
@@ -144,6 +146,7 @@ interface MatrixBucket {
   used: number;
   hasInfo: boolean;
   hasBlockAttrs: boolean;
+  hasSnowAttr: boolean;
 }
 
 interface BuiltBakedCell {
@@ -156,33 +159,43 @@ interface BuiltBakedCell {
   radius: number;
   /** Last assigned CPU tier for hysteresis stability. */
   lastTier: BakedTreeTier;
-  // Tier 1: full crossed-card trees + trunks (+ matching ID-seeded tint info)
+  // Tier 1: full crossed-card trees + trunks (+ matching ID-seeded tint info & snow frost)
   conifers: Float32Array;
   coniferInfo: Float32Array;
+  coniferSnow: Float32Array;
   broads: Float32Array;
   broadInfo: Float32Array;
+  broadSnow: Float32Array;
   birches: Float32Array;
   birchInfo: Float32Array;
+  birchSnow: Float32Array;
   dwarves: Float32Array;
   dwarfInfo: Float32Array;
+  dwarfSnow: Float32Array;
   pines: Float32Array;
   pineInfo: Float32Array;
+  pineSnow: Float32Array;
   willows: Float32Array;
   willowInfo: Float32Array;
+  willowSnow: Float32Array;
   autumns: Float32Array;
   autumnInfo: Float32Array;
+  autumnSnow: Float32Array;
   deadTrees: Float32Array;
   deadInfo: Float32Array;
+  deadSnow: Float32Array;
   trunks: Float32Array;
   trunkInfo: Float32Array;
   // Tier 2: single-atlas billboards (all 8 species x 3 variants in 1 draw call)
   billboardMats: Float32Array;
   billboardInfo: Float32Array;
+  billboardSnow: Float32Array;
   // Tier 3: 16 m uneven-ridgeline block impostors (1 draw call)
   impostorMats: Float32Array;
   impostorInfo: Float32Array;
   impostorCols: Float32Array;
   impostorShapes: Float32Array;
+  impostorSnow: Float32Array;
   // Gameplay queries (active trees only)
   trunksColl: TrunkCollider[];
   casters: BlobCaster[];
@@ -236,6 +249,8 @@ function makeBakedTierMaterial(
   u: BakedUniforms,
   tier: 'full' | 'trunk' | 'billboard' | 'impostor',
   swayAmp: number,
+  snowMap?: THREE.Texture,
+  isDeciduous = false,
 ): THREE.MeshLambertMaterial {
   const isTrunk = tier === 'trunk';
   const isBillboard = tier === 'billboard' || tier === 'impostor';
@@ -246,7 +261,8 @@ function makeBakedTierMaterial(
     alphaTest: isTrunk ? 0.0 : 0.45,
     side: isTrunk ? THREE.FrontSide : THREE.DoubleSide,
   });
-  mat.customProgramCacheKey = () => `psx-baked-tree-v3-${tier}-${swayAmp.toFixed(2)}`;
+  mat.customProgramCacheKey = () =>
+    `psx-baked-tree-v4-${tier}-${swayAmp.toFixed(2)}-${snowMap ? 'sn' : 'ns'}-${isDeciduous ? 'dec' : 'evg'}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = u.uWindTime;
     shader.uniforms.uWindDir = u.uWindDir;
@@ -261,6 +277,8 @@ function makeBakedTierMaterial(
     shader.uniforms.uGladeGolden = u.uGladeGolden;
     shader.uniforms.uGladeCount = u.uGladeCount;
     shader.uniforms.uGladeCenters = u.uGladeCenters;
+    shader.uniforms.uSnowEnabled = u.uSnowEnabled;
+    if (snowMap) shader.uniforms.uSnowMap = { value: snowMap };
     shader.uniforms.uSwayAmp = { value: swayAmp };
 
     const bbAtlasW = BILLBOARD_ATLAS_COLS * BILLBOARD_CELL_W;
@@ -304,7 +322,9 @@ function makeBakedTierMaterial(
           uniform vec3 uCameraPos;
           ${isImpostor ? 'uniform float uBillboardEnd; uniform float uFadeHalf; uniform float uViewEnd;' : ''}
           attribute vec4 aTreeInfo;
+          attribute float aSnowFrost;
           varying vec4 vTreeInfo;
+          varying float vSnowFrost;
           varying vec2 vQuadUv;
           varying vec3 vBakedWorldPos;
           varying vec3 vWorldRight;
@@ -317,6 +337,7 @@ function makeBakedTierMaterial(
           `#include <uv_vertex>
           vQuadUv = uv;
           vTreeInfo = aTreeInfo;
+          vSnowFrost = aSnowFrost;
           ${isImpostor ? 'vBlockColor = aBlockColor; vBlockShape = aBlockShape;' : ''}
           ${uvRemapVert}`,
         )
@@ -374,6 +395,7 @@ function makeBakedTierMaterial(
           uniform float uWindStrength;
           uniform float uSwayAmp;
           attribute vec4 aTreeInfo;
+          ${!isTrunk ? 'attribute float aSnowFrost; varying float vSnowFrost;' : ''}
           varying vec4 vTreeInfo;
           varying vec2 vQuadUv;
           varying vec3 vBakedWorldPos;`,
@@ -382,7 +404,8 @@ function makeBakedTierMaterial(
           '#include <uv_vertex>',
           `#include <uv_vertex>
           vQuadUv = uv;
-          vTreeInfo = aTreeInfo;`,
+          vTreeInfo = aTreeInfo;
+          ${!isTrunk ? 'vSnowFrost = aSnowFrost;' : ''}`,
         )
         .replace(
           '#include <begin_vertex>',
@@ -514,13 +537,70 @@ function makeBakedTierMaterial(
         uniform float uGladeGolden;
         uniform float uGladeCount;
         uniform vec4 uGladeCenters[${MAX_ACTIVE_GLADES}];
+        uniform float uSnowEnabled;
+        ${snowMap ? 'uniform sampler2D uSnowMap;' : ''}
         varying vec4 vTreeInfo;
+        ${!isTrunk ? 'varying float vSnowFrost;' : ''}
         varying vec2 vQuadUv;
         varying vec3 vBakedWorldPos;
         ${isBillboard ? 'varying vec3 vWorldRight; varying vec3 vRightView; varying vec3 vUpView;' : ''}
         ${isImpostor ? 'varying vec4 vBlockColor; varying vec2 vBlockShape;' : ''}
         ${BAYER_GLSL}
         ${TREE_VARIATION_GLSL}`,
+      )
+      .replace(
+        '#include <map_fragment>',
+        tier === 'full' && snowMap
+          ? `#ifdef USE_MAP
+              vec4 baseTex = texture2D( map, vMapUv );
+              if (uSnowEnabled > 0.5 && vSnowFrost > 0.02) {
+                vec4 snowTex = texture2D( uSnowMap, vMapUv );
+                ${
+                  isDeciduous
+                    ? `float swapB = bayer4ThresholdBaked(gl_FragCoord.xy);
+                       float leafKeep = 1.0 - smoothstep(0.18, 0.72, vSnowFrost);
+                       vec4 pickTex = (swapB < leafKeep) ? baseTex : snowTex;
+                       diffuseColor *= pickTex;`
+                    : `float snMix = smoothstep(0.02, 0.78, vSnowFrost);
+                       vec3 snRgb = mix(baseTex.rgb, snowTex.rgb, snMix);
+                       float snAlpha = mix(baseTex.a, max(baseTex.a, snowTex.a), snMix);
+                       diffuseColor *= vec4(snRgb, snAlpha);`
+                }
+              } else {
+                diffuseColor *= baseTex;
+              }
+            #endif`
+          : tier === 'billboard'
+            ? `#ifdef USE_MAP
+                vec4 baseTex = texture2D( map, vMapUv );
+                if (uSnowEnabled > 0.5 && vSnowFrost > 0.02) {
+                  vec4 snowTex = texture2D( map, vec2(vMapUv.x, vMapUv.y - 0.5) );
+                  float bbRow = vTreeInfo.y;
+                  bool isDecRow = (bbRow > 0.5 && bbRow < 2.5) || (bbRow > 4.5 && bbRow < 6.5);
+                  if (isDecRow) {
+                    float swapB = bayer4ThresholdBaked(gl_FragCoord.xy);
+                    float leafKeep = 1.0 - smoothstep(0.18, 0.72, vSnowFrost);
+                    diffuseColor *= (swapB < leafKeep) ? baseTex : snowTex;
+                  } else {
+                    float snMix = smoothstep(0.02, 0.78, vSnowFrost);
+                    diffuseColor *= vec4(mix(baseTex.rgb, snowTex.rgb, snMix), mix(baseTex.a, max(baseTex.a, snowTex.a), snMix));
+                  }
+                } else {
+                  diffuseColor *= baseTex;
+                }
+              #endif`
+            : isImpostor
+              ? `#ifdef USE_MAP
+                  vec4 baseTex = texture2D( map, vMapUv );
+                  if (uSnowEnabled > 0.5 && vSnowFrost > 0.02) {
+                    vec4 snowTex = texture2D( map, vec2(vMapUv.x, vMapUv.y - 0.5) );
+                    float snMix = smoothstep(0.02, 0.78, vSnowFrost);
+                    diffuseColor *= vec4(mix(baseTex.rgb, snowTex.rgb, snMix), mix(baseTex.a, max(baseTex.a, snowTex.a), snMix));
+                  } else {
+                    diffuseColor *= baseTex;
+                  }
+                #endif`
+              : '#include <map_fragment>',
       )
       .replace(
         '#include <alphatest_fragment>',
@@ -652,7 +732,11 @@ export class BakedTreeRenderer {
         new THREE.Vector4(0, 0, 1, 0),
       ],
     },
+    uSnowEnabled: { value: 0 },
   };
+  private snowEnabled = false;
+  private snowLineM = 1800;
+  private snowSeed = 0;
 
   private readonly cardGeo: THREE.BufferGeometry;
   private readonly billboardGeo: THREE.BufferGeometry;
@@ -702,14 +786,14 @@ export class BakedTreeRenderer {
     this.trunkGeo = new THREE.CylinderGeometry(0.4, 1.0, 1.0, 4, 1, true);
     this.trunkGeo.translate(0, 0.5, 0);
 
-    const coniferMat = makeBakedTierMaterial(foliage.conifer, this.uniforms, 'full', 0.032);
-    const broadMat = makeBakedTierMaterial(foliage.broadleaf, this.uniforms, 'full', 0.036);
-    const birchMat = makeBakedTierMaterial(foliage.birch, this.uniforms, 'full', 0.04);
-    const dwarfMat = makeBakedTierMaterial(foliage.dwarfPine, this.uniforms, 'full', 0.025);
-    const pineMat = makeBakedTierMaterial(foliage.pine, this.uniforms, 'full', 0.028);
-    const willowMat = makeBakedTierMaterial(foliage.willow, this.uniforms, 'full', 0.055);
-    const autumnMat = makeBakedTierMaterial(foliage.autumnBroadleaf, this.uniforms, 'full', 0.036);
-    const deadMat = makeBakedTierMaterial(foliage.deadTree, this.uniforms, 'full', 0.008);
+    const coniferMat = makeBakedTierMaterial(foliage.conifer, this.uniforms, 'full', 0.032, foliage.coniferSnow, false);
+    const broadMat = makeBakedTierMaterial(foliage.broadleaf, this.uniforms, 'full', 0.036, foliage.broadleafBare, true);
+    const birchMat = makeBakedTierMaterial(foliage.birch, this.uniforms, 'full', 0.04, foliage.birchBare, true);
+    const dwarfMat = makeBakedTierMaterial(foliage.dwarfPine, this.uniforms, 'full', 0.025, foliage.dwarfPineSnow, false);
+    const pineMat = makeBakedTierMaterial(foliage.pine, this.uniforms, 'full', 0.028, foliage.pineSnow, false);
+    const willowMat = makeBakedTierMaterial(foliage.willow, this.uniforms, 'full', 0.055, foliage.willowBare, true);
+    const autumnMat = makeBakedTierMaterial(foliage.autumnBroadleaf, this.uniforms, 'full', 0.036, foliage.autumnBare, true);
+    const deadMat = makeBakedTierMaterial(foliage.deadTree, this.uniforms, 'full', 0.008, foliage.deadTreeSnow, false);
     const trunkMat = makeBakedTierMaterial(bark, this.uniforms, 'trunk', 0.0);
 
     const bbAtlasMat = makeBakedTierMaterial(foliage.billboardAtlas, this.uniforms, 'billboard', 0.0);
@@ -726,18 +810,18 @@ export class BakedTreeRenderer {
     const dDepth = makeDepthMat(foliage.dwarfPine);
     this.depthMats.push(cDepth, bDepth, brDepth, dDepth);
 
-    this.t1Conifers = this.createBucket(this.cardGeo, coniferMat, 4096, true, false, cDepth, true);
-    this.t1Broads = this.createBucket(this.cardGeo, broadMat, 4096, true, false, bDepth, true);
-    this.t1Birches = this.createBucket(this.cardGeo, birchMat, 2048, true, false, brDepth, true);
-    this.t1Dwarves = this.createBucket(this.cardGeo, dwarfMat, 1024, true, false, dDepth, true);
-    this.t1Pines = this.createBucket(this.cardGeo, pineMat, 2048, true, false, cDepth, true);
-    this.t1Willows = this.createBucket(this.cardGeo, willowMat, 512, true, false, bDepth, true);
-    this.t1Autumns = this.createBucket(this.cardGeo, autumnMat, 2048, true, false, bDepth, true);
-    this.t1DeadTrees = this.createBucket(this.cardGeo, deadMat, 1024, true, false);
-    this.t1Trunks = this.createBucket(this.trunkGeo, trunkMat, 8192, true, false, undefined, true);
+    this.t1Conifers = this.createBucket(this.cardGeo, coniferMat, 4096, true, false, cDepth, true, true);
+    this.t1Broads = this.createBucket(this.cardGeo, broadMat, 4096, true, false, bDepth, true, true);
+    this.t1Birches = this.createBucket(this.cardGeo, birchMat, 2048, true, false, brDepth, true, true);
+    this.t1Dwarves = this.createBucket(this.cardGeo, dwarfMat, 1024, true, false, dDepth, true, true);
+    this.t1Pines = this.createBucket(this.cardGeo, pineMat, 2048, true, false, cDepth, true, true);
+    this.t1Willows = this.createBucket(this.cardGeo, willowMat, 512, true, false, bDepth, true, true);
+    this.t1Autumns = this.createBucket(this.cardGeo, autumnMat, 2048, true, false, bDepth, true, true);
+    this.t1DeadTrees = this.createBucket(this.cardGeo, deadMat, 1024, true, false, undefined, false, true);
+    this.t1Trunks = this.createBucket(this.trunkGeo, trunkMat, 8192, true, false, undefined, true, false);
 
-    this.t2Billboards = this.createBucket(this.billboardGeo, bbAtlasMat, 24576, true, false);
-    this.t3Impostors = this.createBucket(this.billboardGeo, impAtlasMat, 24576, true, true);
+    this.t2Billboards = this.createBucket(this.billboardGeo, bbAtlasMat, 24576, true, false, undefined, false, true);
+    this.t3Impostors = this.createBucket(this.billboardGeo, impAtlasMat, 24576, true, true, undefined, false, true);
 
     this.group.name = 'baked-trees';
     this.group.visible = false;
@@ -752,6 +836,7 @@ export class BakedTreeRenderer {
     hasBlockAttrs: boolean,
     depthMat?: THREE.MeshDepthMaterial,
     allowShadow = false,
+    hasSnowAttr = false,
   ): MatrixBucket {
     const cap = Math.max(256, initialCap);
     const geo = baseGeo.clone();
@@ -768,6 +853,11 @@ export class BakedTreeRenderer {
       shapeAttr.setUsage(THREE.DynamicDrawUsage);
       geo.setAttribute('aBlockShape', shapeAttr);
     }
+    if (hasSnowAttr) {
+      const snowAttr = new THREE.InstancedBufferAttribute(new Float32Array(cap), 1);
+      snowAttr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('aSnowFrost', snowAttr);
+    }
     const mesh = new THREE.InstancedMesh(geo, mat, cap);
     mesh.count = 0;
     mesh.frustumCulled = false;
@@ -775,7 +865,7 @@ export class BakedTreeRenderer {
     if (depthMat) mesh.customDepthMaterial = depthMat;
     mesh.castShadow = allowShadow && this.castShadows;
     this.group.add(mesh);
-    return { mesh, capacity: cap, used: 0, hasInfo, hasBlockAttrs };
+    return { mesh, capacity: cap, used: 0, hasInfo, hasBlockAttrs, hasSnowAttr };
   }
 
   /** Grows an InstancedMesh capacity cleanly so NO individual tree is ever randomly dropped. */
@@ -809,6 +899,14 @@ export class BakedTreeRenderer {
       newShapeAttr.setUsage(THREE.DynamicDrawUsage);
       newGeo.setAttribute('aBlockShape', newShapeAttr);
     }
+    if (b.hasSnowAttr) {
+      const oldSnow = oldGeo.getAttribute('aSnowFrost') as THREE.InstancedBufferAttribute;
+      const newSnowArr = new Float32Array(newCap);
+      newSnowArr.set((oldSnow.array as Float32Array).subarray(0, b.used));
+      const newSnowAttr = new THREE.InstancedBufferAttribute(newSnowArr, 1);
+      newSnowAttr.setUsage(THREE.DynamicDrawUsage);
+      newGeo.setAttribute('aSnowFrost', newSnowAttr);
+    }
 
     const newMesh = new THREE.InstancedMesh(newGeo, oldMesh.material, newCap);
     newMesh.frustumCulled = false;
@@ -837,6 +935,7 @@ export class BakedTreeRenderer {
     info?: Float32Array,
     blockCols?: Float32Array,
     blockShapes?: Float32Array,
+    snow?: Float32Array,
   ): number {
     const count = (mats.length / 16) | 0;
     if (count === 0) return 0;
@@ -852,6 +951,10 @@ export class BakedTreeRenderer {
       (colAttr.array as Float32Array).set(blockCols, b.used * 4);
       const shapeAttr = b.mesh.geometry.getAttribute('aBlockShape') as THREE.InstancedBufferAttribute;
       (shapeAttr.array as Float32Array).set(blockShapes, b.used * 2);
+    }
+    if (b.hasSnowAttr && snow) {
+      const sAttr = b.mesh.geometry.getAttribute('aSnowFrost') as THREE.InstancedBufferAttribute;
+      (sAttr.array as Float32Array).set(snow, b.used);
     }
     b.used += count;
     return count;
@@ -878,6 +981,12 @@ export class BakedTreeRenderer {
         shapeAttr.clearUpdateRanges();
         shapeAttr.addUpdateRange(0, b.used * 2);
         shapeAttr.needsUpdate = true;
+      }
+      if (b.hasSnowAttr) {
+        const sAttr = b.mesh.geometry.getAttribute('aSnowFrost') as THREE.InstancedBufferAttribute;
+        sAttr.clearUpdateRanges();
+        sAttr.addUpdateRange(0, b.used);
+        sAttr.needsUpdate = true;
       }
     }
   }
@@ -997,6 +1106,28 @@ export class BakedTreeRenderer {
     this.uniforms.uGladeGolden.value = clamp(factor01, 0, 1);
   }
 
+  setSnowConfig(enabled: boolean, baseSnowLineM: number, seed: number): void {
+    const changed =
+      this.snowEnabled !== enabled ||
+      Math.abs(this.snowLineM - baseSnowLineM) > 1 ||
+      this.snowSeed !== seed;
+    this.snowEnabled = enabled;
+    this.snowLineM = baseSnowLineM;
+    this.snowSeed = seed;
+    this.uniforms.uSnowEnabled.value = enabled ? 1 : 0;
+    if (changed && this.bakedData && this.builtCells.size > 0) {
+      this.builtCells.clear();
+      this.buildQueue.length = 0;
+      this.buildQueuedKeys.clear();
+      this.lastScanX = Infinity;
+      this.lastPackX = Infinity;
+      this.packDirty = true;
+      if (Number.isFinite(this.lastPlayerX)) {
+        this.warmAround(this.lastPlayerX, this.lastPlayerZ);
+      }
+    }
+  }
+
   setVisible(v: boolean): void {
     this.group.visible = v && this.bakedData !== null;
   }
@@ -1056,25 +1187,34 @@ export class BakedTreeRenderer {
 
     const conifers: number[] = [];
     const coniferInfo: number[] = [];
+    const coniferSnow: number[] = [];
     const broads: number[] = [];
     const broadInfo: number[] = [];
+    const broadSnow: number[] = [];
     const birches: number[] = [];
     const birchInfo: number[] = [];
+    const birchSnow: number[] = [];
     const dwarves: number[] = [];
     const dwarfInfo: number[] = [];
+    const dwarfSnow: number[] = [];
     const pines: number[] = [];
     const pineInfo: number[] = [];
+    const pineSnow: number[] = [];
     const willows: number[] = [];
     const willowInfo: number[] = [];
+    const willowSnow: number[] = [];
     const autumns: number[] = [];
     const autumnInfo: number[] = [];
+    const autumnSnow: number[] = [];
     const deadTrees: number[] = [];
     const deadInfo: number[] = [];
+    const deadSnow: number[] = [];
     const trunks: number[] = [];
     const trunkInfo: number[] = [];
 
     const bbMats: number[] = [];
     const bbInfo: number[] = [];
+    const bbSnow: number[] = [];
 
     const trunksColl: TrunkCollider[] = [];
     const casters: BlobCaster[] = [];
@@ -1092,6 +1232,23 @@ export class BakedTreeRenderer {
       if (baseY < minY) minY = baseY;
       if (baseY + t.heightM > maxY) maxY = baseY + t.heightM;
 
+      // Exact shared snow frost progression (0..1), starting gradually inside dusting zone
+      let snowFrost = 0;
+      if (this.snowEnabled) {
+        const s = evaluateSnowAt({
+          wx: t.wx,
+          wz: t.wz,
+          elevM: t.wy,
+          slopeDeg: 10,
+          ridgeCurv: 0,
+          northFacing: 0,
+          baseSnowLineM: this.snowLineM,
+          enabled: true,
+          seed: this.snowSeed,
+        });
+        snowFrost = s.vegetationFrost;
+      }
+
       // Tier 1: full crossed-card tree + optional 4-sided trunk + identical ID-seeded tint info
       _euler.set(0, t.yaw, 0);
       _quat.setFromEuler(_euler);
@@ -1103,42 +1260,52 @@ export class BakedTreeRenderer {
 
       let targetMats: number[];
       let targetInfo: number[];
+      let targetSnow: number[];
       switch (t.species) {
         case SPECIES_CONIFER:
           targetMats = conifers;
           targetInfo = coniferInfo;
+          targetSnow = coniferSnow;
           break;
         case SPECIES_BROADLEAF:
           targetMats = broads;
           targetInfo = broadInfo;
+          targetSnow = broadSnow;
           break;
         case SPECIES_BIRCH:
           targetMats = birches;
           targetInfo = birchInfo;
+          targetSnow = birchSnow;
           break;
         case SPECIES_PINE:
           targetMats = pines;
           targetInfo = pineInfo;
+          targetSnow = pineSnow;
           break;
         case SPECIES_WILLOW:
           targetMats = willows;
           targetInfo = willowInfo;
+          targetSnow = willowSnow;
           break;
         case SPECIES_AUTUMN_BROADLEAF:
           targetMats = autumns;
           targetInfo = autumnInfo;
+          targetSnow = autumnSnow;
           break;
         case SPECIES_DEAD_TREE:
           targetMats = deadTrees;
           targetInfo = deadInfo;
+          targetSnow = deadSnow;
           break;
         default:
           targetMats = dwarves;
           targetInfo = dwarfInfo;
+          targetSnow = dwarfSnow;
           break;
       }
       for (let k = 0; k < 16; k++) targetMats.push(_m4.elements[k]);
       targetInfo.push(0, 0, t.visual.hueShift, t.visual.brightnessMult);
+      targetSnow.push(snowFrost);
 
       if (t.species !== SPECIES_DWARF_PINE && t.trunkRadiusM > 0) {
         if (
@@ -1160,7 +1327,7 @@ export class BakedTreeRenderer {
         casters.push({ x: t.wx, y: t.wy, z: t.wz, radius: clamp(t.widthM * 0.42, 1.8, 5.4) });
       }
 
-      // Tier 2: exact same tree as ONE camera-facing billboard (identical anchor, height, width, species sprite + ID tint)
+      // Tier 2: exact same tree as ONE camera-facing billboard (identical anchor, height, width, species sprite + ID tint + snow frost)
       _pos.set(t.wx, baseY, t.wz);
       _quat.identity();
       _scale.set(t.widthM, t.heightM, t.widthM);
@@ -1172,6 +1339,7 @@ export class BakedTreeRenderer {
         t.visual.hueShift,
         t.visual.brightnessMult,
       );
+      bbSnow.push(snowFrost);
 
       activeTrees++;
     }
@@ -1184,6 +1352,7 @@ export class BakedTreeRenderer {
     const impInfo: number[] = [];
     const impCols: number[] = [];
     const impShapes: number[] = [];
+    const impSnow: number[] = [];
 
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i];
@@ -1205,6 +1374,21 @@ export class BakedTreeRenderer {
       impInfo.push(variantCol, canopyRow, b.hueShift, b.brightMult);
       impCols.push(b.r, b.g, b.b, b.outlineSeed);
       impShapes.push(b.coniferFrac, b.heightSpread);
+      let bFrost = 0;
+      if (this.snowEnabled) {
+        bFrost = evaluateSnowAt({
+          wx: b.wx,
+          wz: b.wz,
+          elevM: b.wy,
+          slopeDeg: 10,
+          ridgeCurv: 0,
+          northFacing: 0,
+          baseSnowLineM: this.snowLineM,
+          enabled: true,
+          seed: this.snowSeed,
+        }).vegetationFrost;
+      }
+      impSnow.push(bFrost);
     }
 
     const centerX = (cell.cx + 0.5) * cellSizeM;
@@ -1223,28 +1407,38 @@ export class BakedTreeRenderer {
       lastTier: prevTier ?? 'impostor',
       conifers: new Float32Array(conifers),
       coniferInfo: new Float32Array(coniferInfo),
+      coniferSnow: new Float32Array(coniferSnow),
       broads: new Float32Array(broads),
       broadInfo: new Float32Array(broadInfo),
+      broadSnow: new Float32Array(broadSnow),
       birches: new Float32Array(birches),
       birchInfo: new Float32Array(birchInfo),
+      birchSnow: new Float32Array(birchSnow),
       dwarves: new Float32Array(dwarves),
       dwarfInfo: new Float32Array(dwarfInfo),
+      dwarfSnow: new Float32Array(dwarfSnow),
       pines: new Float32Array(pines),
       pineInfo: new Float32Array(pineInfo),
+      pineSnow: new Float32Array(pineSnow),
       willows: new Float32Array(willows),
       willowInfo: new Float32Array(willowInfo),
+      willowSnow: new Float32Array(willowSnow),
       autumns: new Float32Array(autumns),
       autumnInfo: new Float32Array(autumnInfo),
+      autumnSnow: new Float32Array(autumnSnow),
       deadTrees: new Float32Array(deadTrees),
       deadInfo: new Float32Array(deadInfo),
+      deadSnow: new Float32Array(deadSnow),
       trunks: new Float32Array(trunks),
       trunkInfo: new Float32Array(trunkInfo),
       billboardMats: new Float32Array(bbMats),
       billboardInfo: new Float32Array(bbInfo),
+      billboardSnow: new Float32Array(bbSnow),
       impostorMats: new Float32Array(impMats),
       impostorInfo: new Float32Array(impInfo),
       impostorCols: new Float32Array(impCols),
       impostorShapes: new Float32Array(impShapes),
+      impostorSnow: new Float32Array(impSnow),
       trunksColl,
       casters,
       treeCount: activeTrees,
@@ -1411,19 +1605,19 @@ export class BakedTreeRenderer {
       const wantT3 = maxD >= billboardEnd - crossPad && minD <= viewEnd + crossPad;
 
       if (wantT1) {
-        this.appendBucketData(this.t1Conifers, c.conifers, c.coniferInfo);
-        this.appendBucketData(this.t1Broads, c.broads, c.broadInfo);
-        this.appendBucketData(this.t1Birches, c.birches, c.birchInfo);
-        this.appendBucketData(this.t1Dwarves, c.dwarves, c.dwarfInfo);
-        this.appendBucketData(this.t1Pines, c.pines, c.pineInfo);
-        this.appendBucketData(this.t1Willows, c.willows, c.willowInfo);
-        this.appendBucketData(this.t1Autumns, c.autumns, c.autumnInfo);
-        this.appendBucketData(this.t1DeadTrees, c.deadTrees, c.deadInfo);
+        this.appendBucketData(this.t1Conifers, c.conifers, c.coniferInfo, undefined, undefined, c.coniferSnow);
+        this.appendBucketData(this.t1Broads, c.broads, c.broadInfo, undefined, undefined, c.broadSnow);
+        this.appendBucketData(this.t1Birches, c.birches, c.birchInfo, undefined, undefined, c.birchSnow);
+        this.appendBucketData(this.t1Dwarves, c.dwarves, c.dwarfInfo, undefined, undefined, c.dwarfSnow);
+        this.appendBucketData(this.t1Pines, c.pines, c.pineInfo, undefined, undefined, c.pineSnow);
+        this.appendBucketData(this.t1Willows, c.willows, c.willowInfo, undefined, undefined, c.willowSnow);
+        this.appendBucketData(this.t1Autumns, c.autumns, c.autumnInfo, undefined, undefined, c.autumnSnow);
+        this.appendBucketData(this.t1DeadTrees, c.deadTrees, c.deadInfo, undefined, undefined, c.deadSnow);
         this.appendBucketData(this.t1Trunks, c.trunks, c.trunkInfo);
         fullTrees += c.treeCount;
       }
       if (wantT2) {
-        this.appendBucketData(this.t2Billboards, c.billboardMats, c.billboardInfo);
+        this.appendBucketData(this.t2Billboards, c.billboardMats, c.billboardInfo, undefined, undefined, c.billboardSnow);
         billboards += c.treeCount;
       }
       if (wantT3) {
@@ -1433,6 +1627,7 @@ export class BakedTreeRenderer {
           c.impostorInfo,
           c.impostorCols,
           c.impostorShapes,
+          c.impostorSnow,
         );
         impostorBlocks += c.impostorCount;
       }

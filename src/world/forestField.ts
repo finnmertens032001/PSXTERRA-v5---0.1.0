@@ -4,7 +4,7 @@
  */
 
 import { latLonToTileFloat, metersPerPixel, tileToLatLon, type TileCoord } from '../core/geo';
-import { clamp, lerp } from '../core/math';
+import { clamp, lerp, smoothstep } from '../core/math';
 import { fbm2D, hash2D } from '../core/noise';
 import { sampleDemBilinear } from '../data/elevation';
 import { MASK_AGRICULTURAL, MASK_ARTIFICIAL } from '../data/naturalize';
@@ -61,7 +61,13 @@ export type GroundFloraKind =
   | 'heather'
   | 'blueberry'
   | 'alpineMoss'
-  | 'lichenBoulder';
+  | 'lichenBoulder'
+  | 'snowBush'
+  | 'frostedGrass'
+  | 'frozenSeedHead'
+  | 'hardyWhiteFlower'
+  | 'snowStone'
+  | 'snowJuniper';
 
 export interface ForestField {
   tile: TileCoord;
@@ -119,6 +125,10 @@ export interface ForestSample {
   altRatio?: number;
   /** Optional local terrain slope in degrees */
   slopeDeg?: number;
+  /** Optional 0..1 snow coverage (0 = snow-free, >0 = dusting/light/deep snow) */
+  snowCoverage?: number;
+  /** Optional 0..1 deep snow weight */
+  snowDeep?: number;
 }
 
 export interface ForestInstance {
@@ -812,6 +822,34 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
             });
           };
 
+          // 0. Snowy biome & dusting transition (zero summer flowers, mushrooms, or ferns in light/deep snow)
+          const snowCov = sample.snowCoverage ?? 0;
+          const snowDeep = sample.snowDeep ?? 0;
+          if (snowCov > 0.08 && !isWetBank) {
+            const snowKeepProb = clamp(lerp(0.66, 0.34, snowDeep) * dScaleClamped, 0.0, 0.78);
+            const swapToSnow = snowDeep > 0.25 || varU < smoothstep(0.08, 0.56, snowCov);
+            if (swapToSnow) {
+              if (groundRoll < snowKeepProb && slopeDeg < 34) {
+                if (isForestCore && varT > 0.89 && slopeDeg < 22) {
+                  pushGround('fallenLog', 0.30 + varS * 0.22, 2.8 + varS * 3.8, undefined, (varS - 0.5) * 0.08);
+                } else if (varT > 0.82) {
+                  pushGround('snowStone', 0.34 + varS * 0.42, 0.68 + varS * 0.72);
+                } else if (varT > 0.66 && !isRock) {
+                  pushGround('snowJuniper', 0.44 + varS * 0.36, 1.05 + varS * 0.82);
+                } else if (varT > 0.50 && !isRock) {
+                  pushGround('snowBush', 0.72 + varS * 0.58, 1.15 + varS * 0.90);
+                } else if (varT > 0.44 && snowDeep < 0.68 && slopeDeg < 22) {
+                  pushGround('hardyWhiteFlower', 0.28 + varS * 0.18, 0.56 + varS * 0.34);
+                } else if (varT > 0.22) {
+                  pushGround('frozenSeedHead', 0.42 + varS * 0.34, 0.64 + varS * 0.44);
+                } else if (snowDeep < 0.85 || varT > 0.08) {
+                  pushGround('frostedGrass', 0.30 + varS * 0.24, 0.64 + varS * 0.44);
+                }
+              }
+              continue;
+            }
+          }
+
           // 1. Sunny Glade clearing: lush wildflower meadow with clustered warm/cool flowers & grass
           if (isGladeClearing) {
             const gladeProb = clamp((0.68 + sample.shrubDensity * 0.24) * dScaleClamped, 0.0, 0.94);
@@ -1058,21 +1096,46 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
 
         // Forest-floor undergrowth tucked near trunks (denser inside mature forest cores)
         if (sample.shrubDensity > 0.20 && varB > 0.48 && out.length < maxInstances) {
-          let gk: GroundFloraKind = 'fern';
-          let gh = 1.0 + varA * 1.1;
-          let gw = 1.4 + varA * 1.2;
-          if (sample.density > 0.52 && varC > 0.78) {
-            gk = 'mushroom';
-            gh = 0.28 + varA * 0.26;
-            gw = 0.5 + varA * 0.42;
-          } else if (varC > 0.55) {
-            gk = 'tallGrass';
-            gh = 0.7 + varA * 0.6;
-            gw = 1.05 + varA * 0.85;
-          } else if (varC < 0.26) {
-            gk = 'bush';
-            gh = 1.15 + varA * 1.2;
-            gw = 1.65 + varA * 1.3;
+          const sCov = sample.snowCoverage ?? 0;
+          const sDeep = sample.snowDeep ?? 0;
+          let gk: GroundFloraKind;
+          let gh: number;
+          let gw: number;
+          if (sDeep > 0.25 || (sCov > 0.10 && varA < smoothstep(0.10, 0.58, sCov))) {
+            if (varC > 0.72) {
+              gk = 'snowStone';
+              gh = 0.34 + varA * 0.36;
+              gw = 0.65 + varA * 0.62;
+            } else if (varC > 0.42) {
+              gk = 'snowBush';
+              gh = 0.74 + varA * 0.58;
+              gw = 1.15 + varA * 0.85;
+            } else if (varC > 0.18) {
+              gk = 'frozenSeedHead';
+              gh = 0.42 + varA * 0.32;
+              gw = 0.64 + varA * 0.40;
+            } else {
+              gk = 'frostedGrass';
+              gh = 0.30 + varA * 0.24;
+              gw = 0.62 + varA * 0.42;
+            }
+          } else {
+            gk = 'fern';
+            gh = 1.0 + varA * 1.1;
+            gw = 1.4 + varA * 1.2;
+            if (sample.density > 0.52 && varC > 0.78) {
+              gk = 'mushroom';
+              gh = 0.28 + varA * 0.26;
+              gw = 0.5 + varA * 0.42;
+            } else if (varC > 0.55) {
+              gk = 'tallGrass';
+              gh = 0.7 + varA * 0.6;
+              gw = 1.05 + varA * 0.85;
+            } else if (varC < 0.26) {
+              gk = 'bush';
+              gh = 1.15 + varA * 1.2;
+              gw = 1.65 + varA * 1.3;
+            }
           }
           out.push({
             wx: wx + (jx - 0.5) * 1.6,

@@ -30,7 +30,7 @@ export function createBiomeTerrainMaterial(
   });
 
   mat.customProgramCacheKey = () =>
-    `psx-biome-terrain-v9-${ecoTex ? 'eco' : 'noeco'}-${litterTex ? 'lit' : 'nolit'}`;
+    `psx-biome-terrain-v10-${ecoTex ? 'eco' : 'noeco'}-${litterTex ? 'lit' : 'nolit'}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uBiomeBankMap = { value: biomeBankTex };
     shader.uniforms.uBiomeTexSize = { value: biomeTexSize };
@@ -67,6 +67,9 @@ export function createBiomeTerrainMaterial(
     shader.uniforms.uGladeGolden = shared.uGladeGolden;
     shader.uniforms.uGladeCount = shared.uGladeCount;
     shader.uniforms.uGladeCenters = shared.uGladeCenters;
+    shader.uniforms.uSnowEnabled = shared.uSnowEnabled;
+    shader.uniforms.uSnowLineM = shared.uSnowLineM;
+    shader.uniforms.uSnowSeed = shared.uSnowSeed;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -126,6 +129,9 @@ export function createBiomeTerrainMaterial(
         uniform float uGladeGolden;
         uniform float uGladeCount;
         uniform vec4 uGladeCenters[4];
+        uniform float uSnowEnabled;
+        uniform float uSnowLineM;
+        uniform float uSnowSeed;
         varying vec3 vBiomeWorldPos;
         varying vec3 vBiomeWorldNormal;
 
@@ -300,8 +306,17 @@ export function createBiomeTerrainMaterial(
           col = mix(col, cliffCol, cliffMask);
         }
 
-        // Carpathian alpine & subalpine zones (wavy treeline; NO snow; strictly dormant below ~0.78 * localTl)
+        // Scale-invariant convex ridge (+) / concave gully (-) curvature shared by alpine ridges & snow
+        vec3 dPosX_s = dFdx(vBiomeWorldPos);
+        vec3 dPosY_s = dFdy(vBiomeWorldPos);
+        vec3 dNormX_s = dFdx(vBiomeWorldNormal);
+        vec3 dNormY_s = dFdy(vBiomeWorldNormal);
+        float posDen_s = max(dot(dPosX_s, dPosX_s) + dot(dPosY_s, dPosY_s), 1e-4);
+        float ridgeCurvShared = clamp(((dot(dPosX_s, dNormX_s) + dot(dPosY_s, dNormY_s)) / posDen_s) * 42.0, -1.0, 1.0);
+
+        // Carpathian alpine & subalpine zones (wavy treeline; strictly dormant below ~0.78 * localTl)
         float snowMask = 0.0;
+        float snowDeep = 0.0;
         float tlBase = max(120.0, uTreeLineM);
         float tlAmp = min(115.0, max(24.0, tlBase * 0.085));
         float tlWarpX = vBiomeWorldPos.x + sin(vBiomeWorldPos.z * 0.0012 + 0.7) * 120.0;
@@ -316,13 +331,7 @@ export function createBiomeTerrainMaterial(
           float zoneW = clamp(max(subW, alpW), 0.0, 1.0) * (1.0 - bankFactor);
 
           if (zoneW > 0.005) {
-            // Scale-invariant convex ridge (+) / concave gully (-) curvature from smooth world normals
-            vec3 dPosX = dFdx(vBiomeWorldPos);
-            vec3 dPosY = dFdy(vBiomeWorldPos);
-            vec3 dNormX = dFdx(vBiomeWorldNormal);
-            vec3 dNormY = dFdy(vBiomeWorldNormal);
-            float posDen = max(dot(dPosX, dPosX) + dot(dPosY, dPosY), 1e-4);
-            float ridgeCurv = clamp(((dot(dPosX, dNormX) + dot(dPosY, dNormY)) / posDen) * 42.0, -1.0, 1.0);
+            float ridgeCurv = ridgeCurvShared;
 
             // Multi-scale organic noise (zero extra texture samplers)
             float nMacro = sin(vBiomeWorldPos.x * 0.013 + cos(vBiomeWorldPos.z * 0.011)) * cos(vBiomeWorldPos.z * 0.015 - 0.6) * 0.5 + 0.5;
@@ -373,6 +382,66 @@ export function createBiomeTerrainMaterial(
 
             // Keep steep cliff texture dominant where sheer cliff already took over
             col = mix(col, alpCol, zoneW * (1.0 - cliffMask * 0.78));
+          }
+        }
+
+        // Unified 3-zone procedural snow (dusting -> light -> deep over ~300 m, matching src/world/snowZones.ts)
+        if (uSnowEnabled > 0.5 && bankFactor < 0.85) {
+          float sSeed = uSnowSeed * 0.0173;
+          vec2 swPos = vBiomeWorldPos.xz;
+          float swX = swPos.x + sin(swPos.y * 0.0016 + sSeed) * 130.0;
+          float swZ = swPos.y + cos(swPos.x * 0.0016 - sSeed * 0.7) * 130.0;
+          float sMacro = sin(swX * 0.0028 + cos(swZ * 0.0025 + sSeed)) * cos(swZ * 0.0030 - sin(swX * 0.0021)) * 0.5 + 0.5;
+          float sDetail = sin(swPos.x * 0.011 - sSeed * 1.3) * cos(swPos.y * 0.011 + sSeed * 0.9) * 0.5 + 0.5;
+          float snowWave = ((sMacro - 0.5) * 1.7 + (sDetail - 0.5) * 0.7) * 95.0;
+          float northFacing = clamp(-vBiomeWorldNormal.z, -1.0, 1.0);
+          float localSnowLine = uSnowLineM + snowWave - northFacing * 78.0 + ridgeCurvShared * 68.0;
+          float heightAbove = elevM - localSnowLine;
+
+          if (heightAbove > -45.0) {
+            float rawT = clamp(heightAbove / 300.0, 0.0, 1.35);
+            float patchN = sin(swPos.x * 0.017 + cos(swPos.y * 0.019 + sSeed)) * cos(swPos.y * 0.016 - sSeed) * 0.5 + 0.5;
+            float fineN = sin(swPos.x * 0.052 + swPos.y * 0.047 + sSeed) * cos(swPos.y * 0.055 - swPos.x * 0.043) * 0.5 + 0.5;
+            float edgeBreak = (patchN - 0.5) * 0.36 + (fineN - 0.5) * 0.16;
+
+            float slopeDeg = degrees(acos(clamp(vBiomeWorldNormal.y, 0.0, 1.0)));
+            float flatBonus = smoothstep(26.0, 4.0, slopeDeg) * 0.14;
+            float gullyBonus = smoothstep(0.05, 0.72, -ridgeCurvShared) * 0.18;
+            float crestShed = smoothstep(0.18, 0.85, ridgeCurvShared) * smoothstep(8.0, 26.0, slopeDeg) * 0.34;
+            float cliffShed = smoothstep(29.0, 48.0, slopeDeg);
+            float ledgeHold = smoothstep(0.55, 0.88, fineN) * 0.18;
+            float slopeKeep = clamp(1.0 - cliffShed * (1.0 - ledgeHold), 0.0, 1.0);
+
+            float covRaw = clamp(rawT + edgeBreak + flatBonus + gullyBonus - crestShed, 0.0, 1.0);
+            float snowCov = clamp(smoothstep(0.06, 0.94, covRaw) * slopeKeep, 0.0, 1.0) * (1.0 - smoothstep(0.42, 0.85, bankFactor));
+            if (snowCov > 0.005) {
+              snowMask = snowCov;
+              snowDeep = smoothstep(0.62, 0.88, snowCov);
+
+              // Sample upgraded low-res procedural snow tile (cool off-white, wind ripples, blue shadows, pebbles, grass tips)
+              vec3 snowTex = sampleExtraGround(vec2(0.5, 0.0), tileUv * 0.82);
+              // Subtle large-scale wind-ripple & blue hollow shadow tint
+              float ripple = sin((swPos.y * 0.19 + swPos.x * 0.05) + sMacro * 3.1) * 0.5 + 0.5;
+              float blueShadow = clamp(smoothstep(0.0, 0.75, -ridgeCurvShared) * 0.52 + (1.0 - ripple) * 0.24, 0.0, 1.0);
+              vec3 snowCol = mix(snowTex, snowTex * vec3(0.76, 0.85, 0.98), blueShadow * 0.58);
+
+              // Subtle low-res sparkle glint pixels (never pure white)
+              vec2 gCell = floor(swPos * 0.95);
+              float gHash = fract(sin(dot(gCell, vec2(127.1, 311.7))) * 43758.5453);
+              float glint = step(0.986, gHash) * snowDeep * smoothstep(0.35, 0.85, ripple);
+              snowCol += vec3(0.055, 0.060, 0.068) * glint;
+
+              // Relief highlight/shadow so snowy ridges and gullies read sharply at distance
+              snowCol *= clamp(1.0 + ridgeCurvShared * 0.11, 0.85, 1.09);
+
+              // Hard cap well below pure white (never blows out under any exposure or time of day)
+              snowCol = clamp(snowCol, vec3(0.14, 0.18, 0.24), vec3(0.74, 0.77, 0.81));
+
+              // Ragged dusting lets grass tips & rocky patches poke through naturally
+              float dustBreak = mix(smoothstep(0.24, 0.74, patchN * 0.65 + fineN * 0.35), 1.0, smoothstep(0.28, 0.68, snowCov));
+              float snowBlend = clamp(smoothstep(0.04, 0.90, snowCov) * mix(0.65, 1.0, dustBreak), 0.0, 1.0);
+              col = mix(col, snowCol, snowBlend);
+            }
           }
         }
 

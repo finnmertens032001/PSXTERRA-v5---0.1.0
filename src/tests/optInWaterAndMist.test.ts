@@ -28,8 +28,8 @@ function makeSlopedFlowAnalysis(size = 48, spanM = 20000) {
 }
 
 describe('Opt-in water defaults, clearing fixes, and puddle filtering', () => {
-  it('tracks MAP_DATA_VERSION = 10 and defaults autoRivers & seaLevelEnabled to OFF', () => {
-    expect(MAP_DATA_VERSION).toBe(10);
+  it('tracks MAP_DATA_VERSION = 11 and defaults autoRivers & seaLevelEnabled to OFF', () => {
+    expect(MAP_DATA_VERSION).toBe(11);
     expect(DEFAULT_MAP_SLIDERS.autoRivers).toBe(false);
     expect(DEFAULT_MAP_SLIDERS.seaLevelEnabled).toBe(false);
   });

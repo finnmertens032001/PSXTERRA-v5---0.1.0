@@ -30,6 +30,8 @@ import {
   getBiomeViewColor,
   type ForestTypeCode,
 } from '../world/biomeEcology';
+import { computeSnowRgb, evaluateSnowAt } from '../world/snowZones';
+import { fbm2D } from '../core/noise';
 
 export class Preview3D {
   private readonly container: HTMLElement;
@@ -53,6 +55,11 @@ export class Preview3D {
   private viewMode: 'relief' | 'biome' = 'relief';
   private biomeLat = 45;
   private biomeTreeLineM = 1800;
+  private snowConfig: { enabled: boolean; baseSnowLineM: number; seed: number } = {
+    enabled: false,
+    baseSnowLineM: 1800,
+    seed: 0,
+  };
   private selEditIds = new Set<string>();
   private selAutoRiverIds = new Set<number>();
   private currentSizeM = 0;
@@ -239,23 +246,23 @@ export class Preview3D {
     if (treeLineM !== undefined) this.biomeTreeLineM = treeLineM;
     this.viewMode = mode;
     if (this.lastPreviewData) {
-      this.applyPreviewData(this.lastPreviewData, this.biomeLat, this.biomeTreeLineM);
+      this.applyTerrainColors(this.lastPreviewData);
     }
   }
 
-  /** Fast update from worker-computed MapPreviewData (terrain + banks + exact rivers). */
-  applyPreviewData(preview: MapPreviewData, lat?: number, treeLineM?: number): void {
-    if (lat !== undefined) this.biomeLat = lat;
-    if (treeLineM !== undefined) this.biomeTreeLineM = treeLineM;
-    this.ensureTerrainMesh(preview.sizeM, preview.gridSize);
+  /** Instant snow-line update in 3D preview without rebuilding geometry or water. */
+  setSnowConfig(cfg: { enabled: boolean; baseSnowLineM: number; seed: number }): void {
+    this.snowConfig = { ...cfg };
+    if (this.lastPreviewData) {
+      this.applyTerrainColors(this.lastPreviewData);
+    }
+  }
+
+  private applyTerrainColors(preview: MapPreviewData): void {
     if (!this.terrainMesh) return;
-
     const geo = this.terrainMesh.geometry;
-    const posAttr = geo.getAttribute('position') as THREE.BufferAttribute;
     const colAttr = geo.getAttribute('color') as THREE.BufferAttribute;
-    const posArr = posAttr.array as Float32Array;
     const colArr = colAttr.array as Float32Array;
-
     const total = preview.gridSize * preview.gridSize;
     const waterCol = BIOME_FLAT_COLORS[BIOME_WATER];
 
@@ -278,11 +285,17 @@ export class Preview3D {
         : null;
 
     const gSize = preview.gridSize;
+    const half = preview.sizeM * 0.5;
+    const cellM = preview.sizeM / Math.max(1, gSize - 1);
     const weights = new Float32Array(FOREST_WEIGHT_COUNT);
+    const snowOn = this.snowConfig.enabled;
+    const snowLine = this.snowConfig.baseSnowLineM;
+    const snowSeed = this.snowConfig.seed;
+
     for (let i = 0; i < total; i++) {
       const h = preview.heights[i];
       const wSurf = preview.waterSurface[i];
-      posArr[i * 3 + 1] = h;
+      const isWater = !Number.isNaN(wSurf);
 
       let r: number;
       let g: number;
@@ -297,7 +310,6 @@ export class Preview3D {
         const bCode = eco.warpedBiomeMask[ei] as BiomeCode;
         const fType = eco.forestTypes[ei] as ForestTypeCode;
         const edgeF = eco.edgeFactor[ei] / 255;
-        const isWater = !Number.isNaN(wSurf);
         const bw = preview.bankWeight[i];
 
         let rgb: readonly [number, number, number];
@@ -331,13 +343,12 @@ export class Preview3D {
         b = rgb[2];
       } else {
         const rawCode = (preview.biomeMask[i] as BiomeCode) ?? 0;
-        const safeCode = (rawCode === BIOME_WATER && Number.isNaN(wSurf) ? 2 : rawCode) as BiomeCode;
+        const safeCode = (rawCode === BIOME_WATER && !isWater ? 2 : rawCode) as BiomeCode;
         const base = BIOME_FLAT_COLORS[safeCode] ?? BIOME_FLAT_COLORS[0];
         r = base[0];
         g = base[1];
         b = base[2];
 
-        // Smooth bank/beach colour blend (gravel, sand, mud, rock, reeds)
         const bw = preview.bankWeight[i];
         const bk = preview.bankMask[i] as BankCode;
         if (bw > 0.02 && bk !== 0) {
@@ -347,10 +358,59 @@ export class Preview3D {
           b = b + (bc[2] - b) * bw;
         }
 
-        if (!Number.isNaN(wSurf)) {
+        if (isWater) {
           r = r * 0.25 + waterCol[0] * 0.75;
           g = g * 0.25 + waterCol[1] * 0.75;
           b = b * 0.25 + waterCol[2] * 0.75;
+        }
+      }
+
+      if (snowOn && !isWater && h > snowLine - 220) {
+        const ix = i % gSize;
+        const iz = (i / gSize) | 0;
+        const ixL = Math.max(0, ix - 1);
+        const ixR = Math.min(gSize - 1, ix + 1);
+        const izU = Math.max(0, iz - 1);
+        const izD = Math.min(gSize - 1, iz + 1);
+        const hL = preview.heights[iz * gSize + ixL];
+        const hR = preview.heights[iz * gSize + ixR];
+        const hU = preview.heights[izU * gSize + ix];
+        const hD = preview.heights[izD * gSize + ix];
+        const dx = (hR - hL) / Math.max(1, (ixR - ixL) * cellM);
+        const dz = (hD - hU) / Math.max(1, (izD - izU) * cellM);
+        const nLen = Math.hypot(-dx, 1, -dz) || 1;
+        const slopeDeg = Math.acos(clamp(1 / nLen, 0, 1)) * (180 / Math.PI);
+        const northFacing = clamp(dz / nLen, -1, 1);
+        const lap = (hL + hR + hU + hD) * 0.25 - h;
+        const ridgeCurv = clamp((-lap / Math.max(1, cellM)) * 6.5, -1, 1);
+        const wx = -half + (ix / Math.max(1, gSize - 1)) * preview.sizeM;
+        const wz = -half + (iz / Math.max(1, gSize - 1)) * preview.sizeM;
+        const s = evaluateSnowAt({
+          wx,
+          wz,
+          elevM: h,
+          slopeDeg,
+          ridgeCurv,
+          northFacing,
+          baseSnowLineM: snowLine,
+          enabled: true,
+          seed: snowSeed,
+        });
+        if (s.coverage > 0.01) {
+          const dN = fbm2D(wx * 0.008, wz * 0.008, 2, snowSeed + 601);
+          const rN = Math.sin(wz * 0.03 + wx * 0.01) * 0.5 + 0.5;
+          [r, g, b] = computeSnowRgb({
+            coverage: s.coverage,
+            dusting: s.dusting,
+            deep: s.deep,
+            ridgeCurv,
+            detailNoise01: dN,
+            rippleNoise01: rN,
+            glintRoll01: 0,
+            baseR: r,
+            baseG: g,
+            baseB: b,
+          });
         }
       }
 
@@ -359,8 +419,31 @@ export class Preview3D {
       colArr[i * 3 + 2] = b / 255;
     }
 
-    posAttr.needsUpdate = true;
     colAttr.needsUpdate = true;
+  }
+
+  /** Fast update from worker-computed MapPreviewData (terrain + banks + exact rivers). */
+  applyPreviewData(
+    preview: MapPreviewData,
+    lat?: number,
+    treeLineM?: number,
+    snowCfg?: { enabled: boolean; baseSnowLineM: number; seed: number },
+  ): void {
+    if (lat !== undefined) this.biomeLat = lat;
+    if (treeLineM !== undefined) this.biomeTreeLineM = treeLineM;
+    if (snowCfg) this.snowConfig = { ...snowCfg };
+    this.ensureTerrainMesh(preview.sizeM, preview.gridSize);
+    if (!this.terrainMesh) return;
+
+    const geo = this.terrainMesh.geometry;
+    const posAttr = geo.getAttribute('position') as THREE.BufferAttribute;
+    const posArr = posAttr.array as Float32Array;
+    const total = preview.gridSize * preview.gridSize;
+    for (let i = 0; i < total; i++) {
+      posArr[i * 3 + 1] = preview.heights[i];
+    }
+    posAttr.needsUpdate = true;
+    this.applyTerrainColors(preview);
     geo.computeVertexNormals();
     geo.computeBoundingSphere();
 

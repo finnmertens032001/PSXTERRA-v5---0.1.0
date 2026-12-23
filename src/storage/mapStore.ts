@@ -558,6 +558,8 @@ export function deserializeMapPayload(text: string): { meta: SavedMapMeta; data:
       ...parsed.data.params,
       mainRiverWidthM: parsed.data.params.mainRiverWidthM ?? 400,
       matchRealWidth: parsed.data.params.matchRealWidth ?? true,
+      snowMode: parsed.data.params.snowMode ?? 'auto',
+      snowLineM: parsed.data.params.snowLineM ?? 1700,
     },
     sizeM: parsed.data.sizeM,
     halfM: parsed.data.halfM,

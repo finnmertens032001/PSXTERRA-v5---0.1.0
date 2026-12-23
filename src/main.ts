@@ -39,6 +39,7 @@ import {
 import { LightPool } from './world/lightPool';
 import { computeLocalTreeLineM } from './world/alpineZones';
 import { computeBiomeSeed, estimateTreeLineM, FOREST_TYPE_NONE, type ForestTypeCode } from './world/biomeEcology';
+import { evaluateSnowAt, resolveMapSnowConfig } from './world/snowZones';
 import {
   BIOME_TELEPORT_OPTIONS,
   findBiomeTeleportTarget,
@@ -690,6 +691,11 @@ function unloadActiveWorld(): void {
   resetPlayerWaterState();
   resetUnderwaterVisuals();
   world.setBakedMap(null);
+  world.bakedTrees.setSnowConfig(false, 1800, 0);
+  world.vegetation.setSnowConfig(false, 1800);
+  sharedUniforms.uSnowEnabled.value = 0;
+  sharedUniforms.uSnowLineM.value = 1800;
+  sharedUniforms.uSnowSeed.value = 0;
   world.resetForOrigin();
   syncGladeUniforms([]);
   heightfieldWorld.clear();
@@ -765,6 +771,11 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
   world.setWaterSampleProvider(() => heightfieldWorld.getWaterSamples());
   const treeLineM = estimateTreeLineM(data.params.lat);
   const mapSeed = computeBiomeSeed(data.params.lat, data.params.lon);
+  const snowCfg = resolveMapSnowConfig(data.params, data.params.lat, treeLineM);
+  sharedUniforms.uSnowEnabled.value = snowCfg.enabled ? 1 : 0;
+  sharedUniforms.uSnowLineM.value = snowCfg.baseSnowLineM;
+  sharedUniforms.uSnowSeed.value = mapSeed;
+  world.vegetation.setSnowConfig(snowCfg.enabled, snowCfg.baseSnowLineM);
   const eco = data.ecology;
   const hasEcoMask = !!(eco && eco.warpedBiomeMask.length === eco.size * eco.size);
   const gridN = data.gridSize;
@@ -800,6 +811,35 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
     const waterWet = wDist < 42 ? clamp(1 - wDist / 42, 0, 1) * 0.55 : 0;
     const slopeDry = clamp((slope - 14) / 36, 0, 0.35);
     out.moisture = clamp(0.42 + waterWet - slopeDry, 0, 1);
+    if (snowCfg.enabled && elev > snowCfg.baseSnowLineM - 220) {
+      const d = 12;
+      const hL = sampler.heightAt(wx - d, wz) ?? elev;
+      const hR = sampler.heightAt(wx + d, wz) ?? elev;
+      const hU = sampler.heightAt(wx, wz - d) ?? elev;
+      const hD = sampler.heightAt(wx, wz + d) ?? elev;
+      const dz = (hD - hU) / (2 * d);
+      const dx = (hR - hL) / (2 * d);
+      const nLen = Math.hypot(-dx, 1, -dz) || 1;
+      const northFacing = clamp(dz / nLen, -1, 1);
+      const lap = (hL + hR + hU + hD) * 0.25 - elev;
+      const ridgeCurv = clamp((-lap / d) * 6.5, -1, 1);
+      const s = evaluateSnowAt({
+        wx,
+        wz,
+        elevM: elev,
+        slopeDeg: slope,
+        ridgeCurv,
+        northFacing,
+        baseSnowLineM: snowCfg.baseSnowLineM,
+        enabled: true,
+        seed: mapSeed,
+      });
+      out.snowCoverage = s.coverage;
+      out.snowDeep = s.deep;
+    } else {
+      out.snowCoverage = 0;
+      out.snowDeep = 0;
+    }
   });
 
   if (data.sunnyGlades !== undefined) {
@@ -838,6 +878,7 @@ function startGeneratedMap(data: GeneratedMapData, meta: SavedMapMeta | null): v
     data.halfM,
     userOptions.forest.farForestDistM,
   );
+  world.bakedTrees.setSnowConfig(snowCfg.enabled, snowCfg.baseSnowLineM, mapSeed);
   world.bakedTrees.setTierDistances(
     userOptions.forest.fullTreeDistM,
     userOptions.forest.billboardDistM,

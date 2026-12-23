@@ -20,6 +20,7 @@ import {
   sampleKrummholzPatchNoise,
 } from '../world/alpineZones';
 import { computeBiomeSeed } from '../world/biomeEcology';
+import { computeSnowRgb, evaluateSnowAt, resolveMapSnowConfig } from '../world/snowZones';
 import {
   computeTreeVisualSeed,
   hashId01,
@@ -499,6 +500,7 @@ export function buildOuterLandscape(p: BuildOuterLandscapeParams): OuterLandscap
   const gSize = OUTER_GRID_SIZE;
   const bN = OUTER_BORDER_SAMPLES;
   const seed = computeBiomeSeed(lat, lon);
+  const snowCfg = resolveMapSnowConfig(sliders, lat, treeLineM);
 
   const borderHeightsNorth = new Float32Array(bN);
   const borderHeightsSouth = new Float32Array(bN);
@@ -557,9 +559,54 @@ export function buildOuterLandscape(p: BuildOuterLandscapeParams): OuterLandscap
     const cg = clamp(tg / tLum, 0.78, 1.22);
     const cb = clamp(tb / tLum, 0.78, 1.22);
 
-    outC[idx * 3] = Math.round(clamp(br * lerp(1, cr, 0.35), 14, 230));
-    outC[idx * 3 + 1] = Math.round(clamp(bg * lerp(1, cg, 0.35), 14, 230));
-    outC[idx * 3 + 2] = Math.round(clamp(bb * lerp(1, cb, 0.35), 14, 230));
+    let eR = clamp(br * lerp(1, cr, 0.35), 14, 230);
+    let eG = clamp(bg * lerp(1, cg, 0.35), 14, 230);
+    let eB = clamp(bb * lerp(1, cb, 0.35), 14, 230);
+    if (snowCfg.enabled) {
+      const hHere = outH[idx];
+      const d = 16;
+      const hL = sampleHeightfieldWorld(innerHeights, innerGrid, sizeM, wx - d, wz);
+      const hR = sampleHeightfieldWorld(innerHeights, innerGrid, sizeM, wx + d, wz);
+      const hU = sampleHeightfieldWorld(innerHeights, innerGrid, sizeM, wx, wz - d);
+      const hD = sampleHeightfieldWorld(innerHeights, innerGrid, sizeM, wx, wz + d);
+      const dx = (hR - hL) / (2 * d);
+      const dz = (hD - hU) / (2 * d);
+      const nLen = Math.hypot(-dx, 1, -dz) || 1;
+      const slopeDeg = Math.acos(clamp(1 / nLen, 0, 1)) * (180 / Math.PI);
+      const northFacing = clamp(dz / nLen, -1, 1);
+      const lap = (hL + hR + hU + hD) * 0.25 - hHere;
+      const ridgeCurv = clamp((-lap / d) * 6.5, -1, 1);
+      const s = evaluateSnowAt({
+        wx,
+        wz,
+        elevM: hHere,
+        slopeDeg,
+        ridgeCurv,
+        northFacing,
+        baseSnowLineM: snowCfg.baseSnowLineM,
+        enabled: true,
+        seed,
+      });
+      if (s.coverage > 0.005) {
+        const dN = fbm2D(wx * 0.0075, wz * 0.0075, 2, seed + 601);
+        const rN = Math.sin((wz * 0.03 + wx * 0.01)) * 0.5 + 0.5;
+        [eR, eG, eB] = computeSnowRgb({
+          coverage: s.coverage,
+          dusting: s.dusting,
+          deep: s.deep,
+          ridgeCurv,
+          detailNoise01: dN,
+          rippleNoise01: rN,
+          glintRoll01: hash2D(Math.round(wx), Math.round(wz), seed + 9311),
+          baseR: eR,
+          baseG: eG,
+          baseB: eB,
+        });
+      }
+    }
+    outC[idx * 3] = Math.round(eR);
+    outC[idx * 3 + 1] = Math.round(eG);
+    outC[idx * 3 + 2] = Math.round(eB);
 
     let fVal = bCode === BIOME_FOREST ? 210 : 0;
     if (ecoRgba) {
@@ -869,6 +916,43 @@ export function buildOuterLandscape(p: BuildOuterLandscapeParams): OuterLandscap
           g = lerp(mg, fg, fMix);
           b = lerp(mb, fb, fMix);
           forestA = Math.round(clamp(fMix, 0, 1) * 255);
+        }
+
+        // Apply identical unified 3-zone snow rules to the outside landscape
+        if (snowCfg.enabled) {
+          const dxS = (hR - hL) / (2 * cellM);
+          const dzS = (hD - hU) / (2 * cellM);
+          const nLen = Math.hypot(-dxS, 1, -dzS) || 1;
+          const slopeDeg = Math.acos(clamp(1 / nLen, 0, 1)) * (180 / Math.PI);
+          const northFacing = clamp(dzS / nLen, -1, 1);
+          const s = evaluateSnowAt({
+            wx,
+            wz,
+            elevM: h,
+            slopeDeg,
+            ridgeCurv,
+            northFacing,
+            baseSnowLineM: snowCfg.baseSnowLineM,
+            enabled: true,
+            seed,
+          });
+          if (s.coverage > 0.005) {
+            const rippleN = Math.sin((wz * 0.03 + wx * 0.01) + fPatch * 3.1) * 0.5 + 0.5;
+            [r, g, b] = computeSnowRgb({
+              coverage: s.coverage,
+              dusting: s.dusting,
+              deep: s.deep,
+              ridgeCurv,
+              detailNoise01: detailN,
+              rippleNoise01: rippleN,
+              glintRoll01: hash2D(gx, gz, seed + 9311),
+              baseR: r,
+              baseG: g,
+              baseB: b,
+            });
+            // Keep forestA slightly muted in deep snow without removing outer forest placement
+            forestA = Math.round(forestA * (1 - s.deep * 0.15));
+          }
         }
       }
 

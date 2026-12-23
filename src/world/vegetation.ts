@@ -108,6 +108,8 @@ export interface GroundContext {
   altRatio?: number;
   slopeDeg?: number;
   waterDistM?: number;
+  snowCoverage?: number;
+  snowDeep?: number;
 }
 
 const GROUND_RADIUS_M = 76;
@@ -149,6 +151,12 @@ interface CachedCell {
   blueberries: Float32Array;
   alpineMosses: Float32Array;
   lichenBoulders: Float32Array;
+  snowBushes: Float32Array;
+  frostedGrass: Float32Array;
+  frozenSeedHeads: Float32Array;
+  hardyWhiteFlowers: Float32Array;
+  snowStones: Float32Array;
+  snowJunipers: Float32Array;
   trunksColl: TrunkCollider[];
   casters: BlobCaster[];
   treeCount: number;
@@ -180,6 +188,8 @@ interface BandUniforms {
   uGladeGolden: THREE.IUniform<number>;
   uGladeCount: THREE.IUniform<number>;
   uGladeCenters: THREE.IUniform<THREE.Vector4[]>;
+  uSnowEnabled: THREE.IUniform<number>;
+  uSnowLineM: THREE.IUniform<number>;
 }
 
 function buildUnitCrossedCardGeometry(): THREE.BufferGeometry {
@@ -348,6 +358,54 @@ function makeFoliageBandMaterial(
   return mat;
 }
 
+function makeFallenLogMaterial(map: THREE.Texture, u: BandUniforms): THREE.MeshLambertMaterial {
+  const mat = makeFoliageBandMaterial(map, u, 0.0, 'trunk');
+  mat.customProgramCacheKey = () => 'psx-veg-v3-fallen-log';
+  const prevCompile = mat.onBeforeCompile;
+  mat.onBeforeCompile = (shader, renderer) => {
+    prevCompile(shader, renderer);
+    shader.uniforms.uSnowEnabled = u.uSnowEnabled;
+    shader.uniforms.uSnowLineM = u.uSnowLineM;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying float vLogUp;`,
+      )
+      .replace(
+        '#include <beginnormal_vertex>',
+        `#include <beginnormal_vertex>
+        vec3 _logWN = objectNormal;
+        #ifdef USE_INSTANCING
+          _logWN = mat3(instanceMatrix) * _logWN;
+        #endif
+        _logWN = normalize(mat3(modelMatrix) * _logWN);
+        vLogUp = clamp(_logWN.y, 0.0, 1.0);`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uSnowEnabled;
+        uniform float uSnowLineM;
+        varying float vLogUp;`,
+      )
+      .replace(
+        '#include <alphatest_fragment>',
+        `#include <alphatest_fragment>
+        if (uSnowEnabled > 0.5 && vVegWorldPos.y > uSnowLineM - 60.0) {
+          float sElev = smoothstep(uSnowLineM - 45.0, uSnowLineM + 210.0, vVegWorldPos.y);
+          float sCap = smoothstep(0.28, 0.72, vLogUp) * sElev;
+          if (sCap > 0.02) {
+            vec3 snowTint = vec3(0.64, 0.69, 0.75);
+            diffuseColor.rgb = mix(diffuseColor.rgb, snowTint, clamp(sCap * 0.92, 0.0, 0.92));
+          }
+        }`,
+      );
+  };
+  return mat;
+}
+
 function makeDepthMat(map: THREE.Texture): THREE.MeshDepthMaterial {
   return new THREE.MeshDepthMaterial({
     depthPacking: THREE.RGBADepthPacking,
@@ -396,6 +454,8 @@ export class VegetationSystem {
         new THREE.Vector4(0, 0, 1, 0),
       ],
     },
+    uSnowEnabled: { value: 0 },
+    uSnowLineM: { value: 1800 },
   };
   private sunnyGlades: SunnyGladeSite[] = [];
   private mapSeed = 0;
@@ -414,6 +474,7 @@ export class VegetationSystem {
   private readonly autumnMat: THREE.MeshLambertMaterial;
   private readonly deadTreeMat: THREE.MeshLambertMaterial;
   private readonly trunkMat: THREE.MeshLambertMaterial;
+  private readonly fallenLogMat: THREE.MeshLambertMaterial;
   private readonly bushMat: THREE.MeshLambertMaterial;
   private readonly fernMat: THREE.MeshLambertMaterial;
   private readonly grassMat: THREE.MeshLambertMaterial;
@@ -432,6 +493,12 @@ export class VegetationSystem {
   private readonly blueberryMat: THREE.MeshLambertMaterial;
   private readonly alpineMossMat: THREE.MeshLambertMaterial;
   private readonly lichenBoulderMat: THREE.MeshLambertMaterial;
+  private readonly snowBushMat: THREE.MeshLambertMaterial;
+  private readonly frostedGrassMat: THREE.MeshLambertMaterial;
+  private readonly frozenSeedHeadMat: THREE.MeshLambertMaterial;
+  private readonly hardyWhiteFlowerMat: THREE.MeshLambertMaterial;
+  private readonly snowStoneMat: THREE.MeshLambertMaterial;
+  private readonly snowJuniperMat: THREE.MeshLambertMaterial;
 
   private readonly coniferDepth: THREE.MeshDepthMaterial;
   private readonly broadDepth: THREE.MeshDepthMaterial;
@@ -466,6 +533,12 @@ export class VegetationSystem {
   private nearBlueberries!: PooledBucket;
   private nearAlpineMosses!: PooledBucket;
   private nearLichenBoulders!: PooledBucket;
+  private nearSnowBushes!: PooledBucket;
+  private nearFrostedGrass!: PooledBucket;
+  private nearFrozenSeedHeads!: PooledBucket;
+  private nearHardyWhiteFlowers!: PooledBucket;
+  private nearSnowStones!: PooledBucket;
+  private nearSnowJunipers!: PooledBucket;
 
   private castShadows = false;
   private lastScanX = Infinity;
@@ -503,6 +576,7 @@ export class VegetationSystem {
     this.autumnMat = makeFoliageBandMaterial(foliage.autumnBroadleaf, this.uniforms, 0.036, 'near');
     this.deadTreeMat = makeFoliageBandMaterial(foliage.deadTree, this.uniforms, 0.008, 'near');
     this.trunkMat = makeFoliageBandMaterial(bark, this.uniforms, 0.0, 'trunk');
+    this.fallenLogMat = makeFallenLogMaterial(bark, this.uniforms);
     this.bushMat = makeFoliageBandMaterial(foliage.bush, this.uniforms, 0.04, 'shrub');
     this.fernMat = makeFoliageBandMaterial(foliage.fern, this.uniforms, 0.045, 'shrub');
     this.grassMat = makeFoliageBandMaterial(foliage.grassTuft, this.uniforms, 0.06, 'shrub');
@@ -521,6 +595,12 @@ export class VegetationSystem {
     this.blueberryMat = makeFoliageBandMaterial(foliage.blueberry, this.uniforms, 0.03, 'shrub');
     this.alpineMossMat = makeFoliageBandMaterial(foliage.alpineMoss, this.uniforms, 0.0, 'shrub');
     this.lichenBoulderMat = makeFoliageBandMaterial(foliage.lichenBoulder, this.uniforms, 0.0, 'shrub');
+    this.snowBushMat = makeFoliageBandMaterial(foliage.snowBush, this.uniforms, 0.025, 'shrub');
+    this.frostedGrassMat = makeFoliageBandMaterial(foliage.frostedGrass, this.uniforms, 0.04, 'shrub');
+    this.frozenSeedHeadMat = makeFoliageBandMaterial(foliage.frozenSeedHead, this.uniforms, 0.035, 'shrub');
+    this.hardyWhiteFlowerMat = makeFoliageBandMaterial(foliage.hardyWhiteFlower, this.uniforms, 0.04, 'shrub');
+    this.snowStoneMat = makeFoliageBandMaterial(foliage.snowStone, this.uniforms, 0.0, 'shrub');
+    this.snowJuniperMat = makeFoliageBandMaterial(foliage.snowJuniper, this.uniforms, 0.015, 'shrub');
 
     this.coniferDepth = makeDepthMat(foliage.conifer);
     this.broadDepth = makeDepthMat(foliage.broadleaf);
@@ -586,6 +666,12 @@ export class VegetationSystem {
     this.disposeBucket(this.nearBlueberries);
     this.disposeBucket(this.nearAlpineMosses);
     this.disposeBucket(this.nearLichenBoulders);
+    this.disposeBucket(this.nearSnowBushes);
+    this.disposeBucket(this.nearFrostedGrass);
+    this.disposeBucket(this.nearFrozenSeedHeads);
+    this.disposeBucket(this.nearHardyWhiteFlowers);
+    this.disposeBucket(this.nearSnowStones);
+    this.disposeBucket(this.nearSnowJunipers);
 
     const nearCap = Math.max(256, this.cfg.MAX_NEAR_TREES);
 
@@ -598,7 +684,7 @@ export class VegetationSystem {
     this.nearAutumns = this.makeBucket(this.cardGeo, this.autumnMat, Math.ceil(nearCap * 0.45), this.broadDepth, true);
     this.nearDeadTrees = this.makeBucket(this.cardGeo, this.deadTreeMat, Math.ceil(nearCap * 0.22));
     this.nearTrunks = this.makeBucket(this.trunkGeo, this.trunkMat, nearCap, undefined, true);
-    this.nearFallenLogs = this.makeBucket(this.trunkGeo, this.trunkMat, Math.ceil(nearCap * 0.16));
+    this.nearFallenLogs = this.makeBucket(this.trunkGeo, this.fallenLogMat, Math.ceil(nearCap * 0.16));
     this.nearBushes = this.makeBucket(this.cardGeo, this.bushMat, Math.ceil(nearCap * 0.55));
     this.nearFerns = this.makeBucket(this.cardGeo, this.fernMat, Math.ceil(nearCap * 0.65));
     this.nearGrass = this.makeBucket(this.cardGeo, this.grassMat, nearCap);
@@ -617,6 +703,12 @@ export class VegetationSystem {
     this.nearBlueberries = this.makeBucket(this.cardGeo, this.blueberryMat, Math.ceil(nearCap * 0.45));
     this.nearAlpineMosses = this.makeBucket(this.cardGeo, this.alpineMossMat, Math.ceil(nearCap * 0.45));
     this.nearLichenBoulders = this.makeBucket(this.cardGeo, this.lichenBoulderMat, Math.ceil(nearCap * 0.35));
+    this.nearSnowBushes = this.makeBucket(this.cardGeo, this.snowBushMat, Math.ceil(nearCap * 0.45));
+    this.nearFrostedGrass = this.makeBucket(this.cardGeo, this.frostedGrassMat, Math.ceil(nearCap * 0.65));
+    this.nearFrozenSeedHeads = this.makeBucket(this.cardGeo, this.frozenSeedHeadMat, Math.ceil(nearCap * 0.35));
+    this.nearHardyWhiteFlowers = this.makeBucket(this.cardGeo, this.hardyWhiteFlowerMat, Math.ceil(nearCap * 0.30));
+    this.nearSnowStones = this.makeBucket(this.cardGeo, this.snowStoneMat, Math.ceil(nearCap * 0.35));
+    this.nearSnowJunipers = this.makeBucket(this.cardGeo, this.snowJuniperMat, Math.ceil(nearCap * 0.40));
   }
 
   applyConfig(cfg: AppConfig): void {
@@ -697,6 +789,11 @@ export class VegetationSystem {
     this.mapSeed = seed | 0;
     this.groundContextProvider = provider;
     this.invalidateCells();
+  }
+
+  setSnowConfig(enabled: boolean, baseSnowLineM: number): void {
+    this.uniforms.uSnowEnabled.value = enabled ? 1 : 0;
+    this.uniforms.uSnowLineM.value = baseSnowLineM;
   }
 
   setSunnyGlades(sites: ReadonlyArray<SunnyGladeSite>): void {
@@ -867,6 +964,12 @@ export class VegetationSystem {
         blueberries: empty,
         alpineMosses: empty,
         lichenBoulders: empty,
+        snowBushes: empty,
+        frostedGrass: empty,
+        frozenSeedHeads: empty,
+        hardyWhiteFlowers: empty,
+        snowStones: empty,
+        snowJunipers: empty,
         trunksColl: [],
         casters: [],
         treeCount: 0,
@@ -894,6 +997,8 @@ export class VegetationSystem {
         ctx.altRatio = undefined;
         ctx.slopeDeg = undefined;
         ctx.waterDistM = undefined;
+        ctx.snowCoverage = undefined;
+        ctx.snowDeep = undefined;
         this.groundContextProvider(wx, wz, ctx);
         if (ctx.biomeCode !== undefined) base.biomeCode = ctx.biomeCode;
         if (ctx.bankCode !== undefined) base.bankCode = ctx.bankCode;
@@ -902,6 +1007,8 @@ export class VegetationSystem {
         if (ctx.altRatio !== undefined) base.altRatio = ctx.altRatio;
         if (ctx.slopeDeg !== undefined) base.slopeDeg = ctx.slopeDeg;
         if (ctx.waterDistM !== undefined) base.waterDistM = ctx.waterDistM;
+        if (ctx.snowCoverage !== undefined) base.snowCoverage = ctx.snowCoverage;
+        if (ctx.snowDeep !== undefined) base.snowDeep = ctx.snowDeep;
         return base;
       },
     });
@@ -934,6 +1041,12 @@ export class VegetationSystem {
     const blueberries: number[] = [];
     const alpineMosses: number[] = [];
     const lichenBoulders: number[] = [];
+    const snowBushes: number[] = [];
+    const frostedGrass: number[] = [];
+    const frozenSeedHeads: number[] = [];
+    const hardyWhiteFlowers: number[] = [];
+    const snowStones: number[] = [];
+    const snowJunipers: number[] = [];
     const trunksColl: TrunkCollider[] = [];
     const casters: BlobCaster[] = [];
 
@@ -986,7 +1099,7 @@ export class VegetationSystem {
         const sinkY =
           gk === 'mushroom' || gk === 'alpineMoss'
             ? 0.04
-            : gk === 'stone' || gk === 'lichenBoulder'
+            : gk === 'stone' || gk === 'lichenBoulder' || gk === 'snowStone'
               ? 0.09
               : gk === 'reed' || gk === 'sedge'
                 ? 0.12
@@ -1014,6 +1127,12 @@ export class VegetationSystem {
         else if (gk === 'blueberry') target = blueberries;
         else if (gk === 'alpineMoss') target = alpineMosses;
         else if (gk === 'lichenBoulder') target = lichenBoulders;
+        else if (gk === 'snowBush') target = snowBushes;
+        else if (gk === 'frostedGrass') target = frostedGrass;
+        else if (gk === 'frozenSeedHead') target = frozenSeedHeads;
+        else if (gk === 'hardyWhiteFlower') target = hardyWhiteFlowers;
+        else if (gk === 'snowStone') target = snowStones;
+        else if (gk === 'snowJuniper') target = snowJunipers;
         else if (gk === 'sapling') {
           const isConif =
             inst.species === SPECIES_CONIFER ||
@@ -1124,6 +1243,12 @@ export class VegetationSystem {
       blueberries: new Float32Array(blueberries),
       alpineMosses: new Float32Array(alpineMosses),
       lichenBoulders: new Float32Array(lichenBoulders),
+      snowBushes: new Float32Array(snowBushes),
+      frostedGrass: new Float32Array(frostedGrass),
+      frozenSeedHeads: new Float32Array(frozenSeedHeads),
+      hardyWhiteFlowers: new Float32Array(hardyWhiteFlowers),
+      snowStones: new Float32Array(snowStones),
+      snowJunipers: new Float32Array(snowJunipers),
       trunksColl,
       casters,
       treeCount,
@@ -1246,6 +1371,12 @@ export class VegetationSystem {
     this.resetBucket(this.nearBlueberries);
     this.resetBucket(this.nearAlpineMosses);
     this.resetBucket(this.nearLichenBoulders);
+    this.resetBucket(this.nearSnowBushes);
+    this.resetBucket(this.nearFrostedGrass);
+    this.resetBucket(this.nearFrozenSeedHeads);
+    this.resetBucket(this.nearHardyWhiteFlowers);
+    this.resetBucket(this.nearSnowStones);
+    this.resetBucket(this.nearSnowJunipers);
 
     camera.updateMatrixWorld();
     _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -1312,6 +1443,12 @@ export class VegetationSystem {
       undergrowthUsed += this.appendBucket(this.nearBlueberries, c.blueberries);
       undergrowthUsed += this.appendBucket(this.nearAlpineMosses, c.alpineMosses);
       undergrowthUsed += this.appendBucket(this.nearLichenBoulders, c.lichenBoulders);
+      undergrowthUsed += this.appendBucket(this.nearSnowBushes, c.snowBushes);
+      undergrowthUsed += this.appendBucket(this.nearFrostedGrass, c.frostedGrass);
+      undergrowthUsed += this.appendBucket(this.nearFrozenSeedHeads, c.frozenSeedHeads);
+      undergrowthUsed += this.appendBucket(this.nearHardyWhiteFlowers, c.hardyWhiteFlowers);
+      undergrowthUsed += this.appendBucket(this.nearSnowStones, c.snowStones);
+      undergrowthUsed += this.appendBucket(this.nearSnowJunipers, c.snowJunipers);
     }
 
     this.finalizeBucket(this.nearConifers);
@@ -1342,6 +1479,12 @@ export class VegetationSystem {
     this.finalizeBucket(this.nearBlueberries);
     this.finalizeBucket(this.nearAlpineMosses);
     this.finalizeBucket(this.nearLichenBoulders);
+    this.finalizeBucket(this.nearSnowBushes);
+    this.finalizeBucket(this.nearFrostedGrass);
+    this.finalizeBucket(this.nearFrozenSeedHeads);
+    this.finalizeBucket(this.nearHardyWhiteFlowers);
+    this.finalizeBucket(this.nearSnowStones);
+    this.finalizeBucket(this.nearSnowJunipers);
 
     this.activeCounts = {
       nearTrees: nearUsed,
@@ -1495,6 +1638,12 @@ export class VegetationSystem {
     this.disposeBucket(this.nearBlueberries);
     this.disposeBucket(this.nearAlpineMosses);
     this.disposeBucket(this.nearLichenBoulders);
+    this.disposeBucket(this.nearSnowBushes);
+    this.disposeBucket(this.nearFrostedGrass);
+    this.disposeBucket(this.nearFrozenSeedHeads);
+    this.disposeBucket(this.nearHardyWhiteFlowers);
+    this.disposeBucket(this.nearSnowStones);
+    this.disposeBucket(this.nearSnowJunipers);
     this.cardGeo.dispose();
     this.trunkGeo.dispose();
     this.coniferMat.dispose();
@@ -1506,6 +1655,7 @@ export class VegetationSystem {
     this.autumnMat.dispose();
     this.deadTreeMat.dispose();
     this.trunkMat.dispose();
+    this.fallenLogMat.dispose();
     this.bushMat.dispose();
     this.fernMat.dispose();
     this.grassMat.dispose();
@@ -1524,6 +1674,12 @@ export class VegetationSystem {
     this.blueberryMat.dispose();
     this.alpineMossMat.dispose();
     this.lichenBoulderMat.dispose();
+    this.snowBushMat.dispose();
+    this.frostedGrassMat.dispose();
+    this.frozenSeedHeadMat.dispose();
+    this.hardyWhiteFlowerMat.dispose();
+    this.snowStoneMat.dispose();
+    this.snowJuniperMat.dispose();
     this.coniferDepth.dispose();
     this.broadDepth.dispose();
     this.birchDepth.dispose();

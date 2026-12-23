@@ -11,8 +11,8 @@ import { buildOuterLandscape } from '../terrain/outerLandscapeBuilder';
 import { DEFAULT_MAP_SLIDERS, MAP_DATA_VERSION } from '../terrain/mapTypes';
 
 describe('Carpathian alpine ridges (no snow)', () => {
-  it('bumps MAP_DATA_VERSION to 10', () => {
-    expect(MAP_DATA_VERSION).toBe(10);
+  it('bumps MAP_DATA_VERSION to 11', () => {
+    expect(MAP_DATA_VERSION).toBe(11);
   });
 
   it('keeps low mountains below treeline strictly non-alpine', () => {
@@ -178,7 +178,7 @@ describe('Carpathian alpine ridges (no snow)', () => {
       seaLevelY: null,
       minElev: 450,
       maxElev: 2250,
-      sliders: DEFAULT_MAP_SLIDERS,
+      sliders: { ...DEFAULT_MAP_SLIDERS, snowMode: 'off' },
       lat: 45.5,
       lon: 24.6,
       treeLineM: 1600,
